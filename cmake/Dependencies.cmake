@@ -276,9 +276,15 @@ if(GT3R_SHADER_MODS AND NOT TARGET gt3r_shader_mods)
   target_compile_definitions(gt3r_shader_mods INTERFACE GT3R_SHADER_MODS=1)
 endif()
 
+# HTTP for RetroAchievements and the GameBanana mod browser. Off: both are built without a client and every request fails
+# as if offline (platforms without an HTTP stack to build against).
+option(GT3R_HTTP "HTTP for RetroAchievements and the GameBanana mod browser" ON)
+
 # Use the OS TLS stack and trust store. Linux packages use the system libcurl.
 function(gt3r_enable_gamebanana target)
-  if(APPLE)
+  if(NOT GT3R_HTTP)
+    target_compile_definitions(${target} PRIVATE GT3R_NO_HTTP=1)
+  elseif(APPLE)
     target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/net/gamebanana_apple.mm")
   elseif(WIN32)
     target_link_libraries(${target} PRIVATE winhttp)

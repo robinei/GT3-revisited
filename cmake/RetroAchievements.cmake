@@ -20,7 +20,9 @@ target_compile_definitions(gt3r_rcheevos PUBLIC RC_HASH_NO_ENCRYPTED RC_HASH_NO_
 
 function(gt3r_add_achievements target)
   target_link_libraries(${target} PRIVATE gt3r_rcheevos)
-  if(APPLE)
+  if(NOT GT3R_HTTP)
+    target_compile_definitions(${target} PRIVATE GT3R_NO_HTTP=1) # (the engine's cmake/Dependencies.cmake)
+  elseif(APPLE)
     set(_http "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/achievements/http_apple.mm")
     target_sources(${target} PRIVATE "${_http}")
     set_source_files_properties("${_http}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

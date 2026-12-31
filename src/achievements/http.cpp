@@ -1,6 +1,14 @@
 #include "achievements/http.h"
 
-#if defined(_WIN32)
+#if GT3R_NO_HTTP
+
+namespace gt3r::ra {
+
+Response post(const Request&) { return {}; } // built without HTTP (GT3R_HTTP off): as if offline
+
+} // namespace gt3r::ra
+
+#elif defined(_WIN32)
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

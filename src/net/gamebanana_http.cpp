@@ -1,6 +1,7 @@
 #include "net/gamebanana.h"
 
-#if defined(_WIN32)
+#if GT3R_NO_HTTP
+#elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winhttp.h>
@@ -12,7 +13,9 @@
 #endif
 
 namespace gt3r::gb {
-#if defined(_WIN32)
+#if GT3R_NO_HTTP
+Response get(const std::string&, const Job&, const Sink&) { return {}; } // built without HTTP (GT3R_HTTP off): as if offline
+#elif defined(_WIN32)
 Response get(const std::string& url, const Job& job, const Sink& sink) {
     struct Handle {
         HINTERNET h;
