@@ -15,6 +15,15 @@ set(CMAKE_CXX_COMPILE_OPTIONS_PIC "")
 set(CMAKE_C_COMPILE_OPTIONS_PIE "")
 set(CMAKE_CXX_COMPILE_OPTIONS_PIE "")
 
+# Threads, for every executable:
+# - libstdc++ takes threads as present only when libpthread's symbols are in the program, which a static link brings in
+#   only whole ("Enable multithreading to use std::thread" otherwise);
+# - a thread made without attributes gets a stack of 32 KiB, which the engine overflows: src/platform/vita_threads.cpp
+#   wraps pthread_create, and --undefined brings that wrapper out of the engine's archive, as nothing else names it
+#   before libstdc++ (linked last) does.
+string(APPEND CMAKE_EXE_LINKER_FLAGS
+       " -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -Wl,--wrap=pthread_create -Wl,--undefined=__wrap_pthread_create")
+
 # Defaults for what the Vita has no use or no library for (still overridable on the command line).
 set(GT3R_HTTP OFF CACHE BOOL "HTTP for RetroAchievements and the GameBanana mod browser")
 set(GT3R_SHADER_MODS OFF CACHE BOOL "Compile shader mods' GLSL at runtime (glslang, SPIRV-Cross)")
