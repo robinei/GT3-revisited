@@ -125,6 +125,35 @@ GT3R_EE_INLINE u32 bits(float f) {
     std::memcpy(&b, &f, 4);
     return b;
 }
+#if GT3R_EE_NATIVE
+// Native arithmetic (the GT3R_EE_NATIVE build option): ee::F's operators use the host's float unit instead of the EE's
+// rules, for CPUs too slow to step races with the integer model below. The PS2's edges stay, so no Inf or NaN reaches the
+// game: an exponent-0 operand or result is a signed zero, an overflow is +-max, a division by zero +-max with the signs'
+// xor, sqrt takes |a|. Rounding is the thread's (round to nearest unless it sets round toward zero, which is closer to the
+// EE's chopping). Results differ from the EE's in the last bits, so a race soon parts from one stepped with exact
+// arithmetic: replays, online races and the tests that compare against the PS2 need exact builds. The functions on raw
+// bits above (ee::add, ee::mul, ...) stay exact.
+GT3R_EE_INLINE float native_in(u32 a) {
+    const u32 e = a & 0x7F800000u;
+    if (!e) return host(a & 0x80000000u);
+    if (e == 0x7F800000u) return host((a & 0x80000000u) | 0x7F7FFFFFu); // exponent 255 is ordinary on the EE: the host's max
+    return host(a);
+}
+GT3R_EE_INLINE u32 native_out(float r) {
+    const u32 b = bits(r);
+    const u32 e = b & 0x7F800000u;
+    if (!e) return b & 0x80000000u;
+    if (e == 0x7F800000u) return (b & 0x80000000u) | 0x7FFFFFFFu;
+    return b;
+}
+GT3R_EE_INLINE u32 add(u32 a, u32 b) { return native_out(native_in(a) + native_in(b)); }
+GT3R_EE_INLINE u32 mul(u32 a, u32 b) { return native_out(native_in(a) * native_in(b)); }
+GT3R_EE_INLINE u32 div(u32 a, u32 b) {
+    if (!(b & 0x7F800000u)) return ((a ^ b) & 0x80000000u) | 0x7FFFFFFFu;
+    return native_out(native_in(a) / native_in(b));
+}
+GT3R_EE_INLINE u32 sqrt(u32 a) { return native_out(std::sqrt(std::fabs(native_in(a)))); }
+#else
 // Add and multiply in integer registers only: on phone cores moving values between the integer and float register files
 // costs more than the arithmetic (Hiby R4, Cortex-A73: 9 / 4 ns per independent add / mul against 17 / 9 ns through
 // doubles; the same bits).
@@ -168,6 +197,7 @@ GT3R_EE_INLINE u32 mul(u32 a, u32 b) {
 // Divide and square root: the divider's recurrence, out of line.
 GT3R_EE_INLINE u32 div(u32 a, u32 b) { return ee::div(a, b); }
 GT3R_EE_INLINE u32 sqrt(u32 a) { return ee::sqrt(a); }
+#endif
 // Float to int (truncates toward zero, saturates) and int to float (chopped to 24 bits) in integer arithmetic.
 GT3R_EE_INLINE s32 to_int(u32 a) {
     const u32 e = (a >> 23) & 0xFF;

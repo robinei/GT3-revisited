@@ -196,6 +196,24 @@ triangles a wheel is certainly not on (`CourseGround`), the collision step skips
 the wall tests whose side is certain (`ee::side_sign`), and `sinf` / `cosf`
 keep their recent results (`ee_math.cpp`).
 
+### Native floats
+
+`-DGT3R_EE_NATIVE=ON` builds `ee::F`'s operators on the host's float unit, for CPUs too slow for the integer
+model. It keeps the EE's edges so that no Inf, NaN or denormal reaches the game: an exponent-0 value is a signed
+zero, an overflow and a division by zero give ±max, and `sqrt` takes |a|. The EE's range reaches past the host's,
+because exponent 255 is an ordinary exponent there: those values, from 2^128 up, are ±max. Within the host's range the
+results are within one bit of the EE's (a sum within three). The functions on raw bits (`ee::add`, `ee::mul`, ...) stay
+exact.
+
+Rounding follows the thread's floating-point mode. Round toward zero is the closest match to the EE's chopping.
+
+Results differ from the EE's in the last bit or two, so a race parts from the PS2's within its first second.
+Lap times stay alike: in a six-car GT4 race at Tsukuba, the first laps came within 1.2 s with rounding to
+nearest and within 0.17 s with round toward zero. That race stepped about 2.8 times faster on an x86-64 desktop.
+
+A native build cannot share replays or online races with exact builds or with the PS2's recordings. The tests
+that compare ee::F with the model or with a platform hash skip in it, and `ee_float_native_edges` checks the edges.
+
 ## Open points
 
 - Gran Turismo Concept's five builds are identified by their own code

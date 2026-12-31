@@ -167,11 +167,15 @@ TEST(ee_float_ps2_known_results) {
     };
     for (const auto& t : mul) {
         CHECK(ee::mul(t[0], t[1]) == t[2]);
+#if !GT3R_EE_NATIVE // (the operators use the host's arithmetic)
         CHECK((ee::F::raw(t[0]) * ee::F::raw(t[1])).bits == t[2]);
+#endif
     }
     for (const auto& t : div) {
         CHECK(ee::div(t[0], t[1]) == t[2]);
+#if !GT3R_EE_NATIVE
         CHECK((ee::F::raw(t[0]) / ee::F::raw(t[1])).bits == t[2]);
+#endif
     }
     for (const auto& t : sqrt) {
         CHECK(ee::sqrt(t[0]) == t[1]);
@@ -188,6 +192,9 @@ TEST(ee_float_ps2_known_results) {
 
 TEST(ee_float_fast_paths_match) {
     // The inline operators of ee::F against the functions they stand for.
+#if GT3R_EE_NATIVE
+    SKIP("GT3R_EE_NATIVE: the operators use the host's arithmetic");
+#endif
     std::mt19937 rng(23);
     int bad = 0;
     for (int i = 0; i < 400000 && bad < 10; ++i) {
@@ -266,6 +273,9 @@ TEST(ee_math_memo_matches) {
 // (checked equal on arm64 and x86-64, with and without FMA contraction). A failure here means a platform's build changes PS2
 // float results, which would make replays and online races differ between platforms.
 TEST(ee_float_platform_hash) {
+#if GT3R_EE_NATIVE
+    SKIP("GT3R_EE_NATIVE: the operators use the host's arithmetic");
+#endif
     std::mt19937 rng(7);
     u64 h[4] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};
     auto mix = [&](int k, u32 v) { h[k] = (h[k] ^ v) * 1099511628211ull; };
@@ -289,6 +299,39 @@ TEST(ee_float_platform_hash) {
 }
 
 
+// GT3R_EE_NATIVE's operators keep the EE's edges: no Inf, NaN or denormal comes out, an exponent-0 operand reads as zero,
+// overflows and divisions by zero give +-max, and values in the host's range come within an ulp of the EE's (a sum within 3:
+// the EE's adder drops bits below its guard bit). The EE's range reaches past the host's (exponent 255 is ordinary there):
+// those values are +-max.
+TEST(ee_float_native_edges) {
+#if !GT3R_EE_NATIVE
+    SKIP("needs GT3R_EE_NATIVE");
+#else
+    using ee::F;
+    const F max = F::raw(0x7FFFFFFFu), denormal = F::raw(0x00000001u), one = F(1.0f);
+    CHECK((max * F(2.0f)).bits == 0x7FFFFFFFu && (-max * F(2.0f)).bits == 0xFFFFFFFFu);
+    CHECK((F(3e38f) * F(1.5f)).bits == 0x7FFFFFFFu); // (4.5e38 is an EE value, past the host's range)
+    CHECK((max + max).bits == 0x7FFFFFFFu);
+    CHECK((one / F::raw(0)).bits == 0x7FFFFFFFu && (one / F::raw(0x80000000u)).bits == 0xFFFFFFFFu);
+    CHECK((one / denormal).bits == 0x7FFFFFFFu); // a denormal divisor is a zero
+    CHECK((denormal + denormal).bits == 0 && (F(1e-30f) * F(1e-30f)).bits == 0);
+    CHECK((F(-1e-30f) * F(1e-30f)).bits == 0x80000000u);
+    CHECK(ee::sqrt(F(-4.0f)).bits == F(2.0f).bits);
+    std::mt19937 rng(29);
+    int bad = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const u32 a = (rng() & 0x807FFFFFu) | ((96 + rng() % 64) << 23), b = (rng() & 0x807FFFFFu) | ((96 + rng() % 64) << 23);
+        const F x = F::raw(a), y = F::raw(b);
+        for (const auto& [n, e] : {std::pair{(x * y).bits, ee::mul(a, b)}, std::pair{(x / y).bits, ee::div(a, b)},
+                                    std::pair{ee::sqrt(x).bits, ee::sqrt(a)}})
+            if ((n ^ e) >> 31 || (n > e ? n - e : e - n) > 1) ++bad;
+        const u32 n = (x + y).bits, e = ee::add(a, b);
+        if (((n ^ e) & 0x7F800000u) == 0 && (n > e ? n - e : e - n) > 3) ++bad;
+    }
+    CHECK(bad == 0);
+#endif
+}
+
 // expf: GT3's (0x26A270) and the later builds' (another routine) near the host's exp over the display's range, negative and
 // positive arguments, exact at 0, the later builds' ends of the scale, and the two routines not giving the same bits.
 TEST(ee_math_exp) {
@@ -301,6 +344,8 @@ TEST(ee_math_exp) {
         }
     CHECK(gt3r::ee::exp_later(F(-100.0f), false).bits == 0 && gt3r::ee::exp_later(F(100.0f), false).bits == 0x7FFFFFFF);
     CHECK(gt3r::ee::exp_later(F::raw(0x7F800000), true).bits == 0); // (a saturated multiple of ln 2 wraps the scale below 0)
+#if !GT3R_EE_NATIVE // (in the host's arithmetic the two can agree)
     CHECK(gt3r::ee::exp(F(1.0f)).bits != gt3r::ee::exp_later(F(1.0f), false).bits ||
           gt3r::ee::exp(F(2.0f)).bits != gt3r::ee::exp_later(F(2.0f), false).bits); // (two routines)
+#endif
 }

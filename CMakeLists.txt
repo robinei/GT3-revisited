@@ -106,6 +106,9 @@ if(GT3R_XR)
   target_compile_definitions(gt3r_engine PUBLIC GT3R_XR=1)
   target_include_directories(gt3r_engine SYSTEM PUBLIC ${GT3R_OPENXR_INCLUDE_DIR})
 endif()
+if(GT3R_EE_NATIVE)
+  target_compile_definitions(gt3r_engine PUBLIC GT3R_EE_NATIVE=1)
+endif()
 # Online play (src/net): Winsock on Windows. The video export's MP4 (formats/mp4_writer.cpp):
 # Media Foundation.
 if(WIN32)

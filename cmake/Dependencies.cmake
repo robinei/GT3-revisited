@@ -80,6 +80,9 @@ option(GT3R_SDL_SHARED "Build the fetched SDL3 as a shared library" OFF)
 # builds take SDL from its development branch at a pinned commit (the Quest APK's
 # android/fetch-sdl.sh --xr fetches the same one); every other build stays on 3.4.
 option(GT3R_XR "OpenXR mode for VR headsets (Meta Quest, PC VR, Linux headsets); needs SDL 3.6 with SDL_GPU OpenXR" OFF)
+# Native float arithmetic for the races' PS2 floats (src/base/ee_float.h): faster on slow CPUs, but races part from the
+# PS2's within seconds, so replays, online races and the exact tests need it off (docs/dev/PHYSICS.md "Native floats").
+option(GT3R_EE_NATIVE "ee::F on the host's float unit instead of the EE's exact rules" OFF)
 set(GT3R_SDL_TAG release-3.4.22)
 set(GT3R_SDL_SHALLOW TRUE)
 if(GT3R_XR)
