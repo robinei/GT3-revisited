@@ -1,5 +1,6 @@
 #include "base/file.h"
 #include "platform/document_tree.h"
+#include "platform/vita_io.h"
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_filesystem.h>
@@ -42,7 +43,11 @@ std::unique_ptr<File> File::open(const std::string& path) {
         io = SDL_IOFromFile(uri.c_str(), "rb");
     }
 #endif
+#if defined(__vita__)
+    io = platform::vita_open_read(path); // (past 2 GB: platform/vita_io.h)
+#else
     if (!io && !in_tree(path)) io = SDL_IOFromFile(path.c_str(), "rb");
+#endif
     if (!io) return nullptr;
     Sint64 sz = SDL_GetIOSize(io);
     if (sz < 0) {
