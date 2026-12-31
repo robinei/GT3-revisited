@@ -24,6 +24,20 @@ set(CMAKE_CXX_COMPILE_OPTIONS_PIE "")
 string(APPEND CMAKE_EXE_LINKER_FLAGS
        " -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -Wl,--wrap=pthread_create -Wl,--undefined=__wrap_pthread_create")
 
+# The printf family, for every executable: newlib's lacks C99's formats (%zu, %jd, %td, %hhu, %a), which the engine and
+# its libraries use. src/platform/vita_printf.cpp wraps them with stb_sprintf, brought out of the engine's archive as the
+# pthread wrapper is.
+include(FetchContent)
+FetchContent_Declare(stb_sprintf
+  URL https://github.com/nothings/stb_sprintf/archive/e48c7f2be8e7fc037291273fc1b80f83b722d7b1.tar.gz
+  URL_HASH SHA256=0387ac9e703a39124fde2bfdf534e12fbee3727545b91e628b6e821217685f86)
+FetchContent_MakeAvailable(stb_sprintf)
+include_directories(SYSTEM ${stb_sprintf_SOURCE_DIR})
+foreach(_fn IN ITEMS printf fprintf sprintf snprintf vprintf vfprintf vsprintf vsnprintf asprintf vasprintf)
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--wrap=${_fn}")
+endforeach()
+string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--undefined=__wrap_vsnprintf")
+
 # Defaults for what the Vita has no use or no library for (still overridable on the command line).
 set(GT3R_HTTP OFF CACHE BOOL "HTTP for RetroAchievements and the GameBanana mod browser")
 set(GT3R_SHADER_MODS OFF CACHE BOOL "Compile shader mods' GLSL at runtime (glslang, SPIRV-Cross)")
