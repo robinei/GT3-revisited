@@ -1,5 +1,7 @@
 #include "formats/ps2/memcard.h"
 
+#include "base/civil_time.h"
+
 #include <algorithm>
 #include <cstring>
 #include <ctime>
@@ -42,6 +44,8 @@ s64 get_time(ByteSpan b, size_t o) {
     if (tm.tm_year < 70 || tm.tm_mon < 0 || tm.tm_mday < 1) return 0;
 #ifdef _WIN32
     s64 t = s64(_mkgmtime(&tm));
+#elif defined(__vita__)
+    s64 t = utc_seconds(tm); // (no timegm)
 #else
     s64 t = s64(timegm(&tm));
 #endif

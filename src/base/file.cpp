@@ -172,6 +172,9 @@ std::optional<HostFileState> host_file_state(const std::string& path) {
 #ifdef __APPLE__
     s.modified = time(st.st_mtimespec);
     s.changed = time(st.st_ctimespec);
+#elif defined(__vita__) // (whole seconds only)
+    s.modified = time(timespec{st.st_mtime, 0});
+    s.changed = time(timespec{st.st_ctime, 0});
 #else
     s.modified = time(st.st_mtim);
     s.changed = time(st.st_ctim);

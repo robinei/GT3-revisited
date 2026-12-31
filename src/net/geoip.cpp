@@ -172,6 +172,8 @@ std::optional<GeoIpFile::FileId> GeoIpFile::file_id(const std::string& path) {
     if (::stat(path.c_str(), &st) != 0) return std::nullopt;
 #ifdef __APPLE__
     const timespec &written = st.st_mtimespec, &changed = st.st_ctimespec;
+#elif defined(__vita__) // (whole seconds only)
+    const timespec written{st.st_mtime, 0}, changed{st.st_ctime, 0};
 #else
     const timespec &written = st.st_mtim, &changed = st.st_ctim;
 #endif

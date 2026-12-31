@@ -13,7 +13,9 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#if !defined(__vita__)
 #include <ifaddrs.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -165,7 +167,11 @@ bool UdpSocket::setup(int family, u16 port, std::string* error, bool loopback) {
     if (family == AF_INET6) {
         auto* s = reinterpret_cast<sockaddr_in6*>(&local);
         s->sin6_family = AF_INET6;
+#if defined(__vita__)
+        s->sin6_addr = in6_addr{}; // (the unspecified address; vitasdk's headers have no in6addr_any)
+#else
         s->sin6_addr = in6addr_any;
+#endif
         s->sin6_port = htons(port);
         len = sizeof(sockaddr_in6);
     } else {
@@ -321,7 +327,9 @@ bool UdpSocket::wait_readable(int timeout_ms) const {
 
 std::vector<std::string> local_addresses() {
     std::vector<std::string> out;
-#if !defined(_WIN32)
+#if defined(__vita__)
+    // (no getifaddrs: none listed)
+#elif !defined(_WIN32)
     ifaddrs* list = nullptr;
     if (getifaddrs(&list) != 0) return out;
     for (ifaddrs* i = list; i; i = i->ifa_next) {

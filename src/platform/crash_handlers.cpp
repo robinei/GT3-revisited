@@ -24,7 +24,9 @@
 #endif
 #include <windows.h>
 #else
+#if !defined(__vita__) // (dladdr names a frame's module: for the backtraces below, which the Vita has none of)
 #include <dlfcn.h>
+#endif
 #include <unistd.h>
 #if defined(SDL_PLATFORM_ANDROID) && defined(__aarch64__)
 #include <ucontext.h>
@@ -149,6 +151,15 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     return g_old_filter ? g_old_filter(info) : EXCEPTION_CONTINUE_SEARCH; // Windows Error Reporting next
 }
 
+void on_abort(int) {
+    log_file::crash_note("Closed by abort()");
+    note_build_once();
+    dump_flight_once();
+}
+
+#elif defined(__vita__)
+
+// --- PlayStation Vita: no POSIX signals; the system writes a core dump of a crash --------
 void on_abort(int) {
     log_file::crash_note("Closed by abort()");
     note_build_once();
@@ -300,6 +311,8 @@ void install_crash_handlers() {
     ULONG guarantee = 64 * 1024;
     SetThreadStackGuarantee(&guarantee);
     g_old_filter = SetUnhandledExceptionFilter(on_exception);
+    std::signal(SIGABRT, on_abort);
+#elif defined(__vita__)
     std::signal(SIGABRT, on_abort);
 #else
     stack_t ss{};
