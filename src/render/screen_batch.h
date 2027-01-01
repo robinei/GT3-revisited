@@ -31,7 +31,7 @@ public:
 private:
     SDL_Texture* sdl_ = nullptr;
     SDL_GPUTexture* gpu_ = nullptr;
-    SDL_GPUDevice* device_ = nullptr;
+    GpuContext* ctx_ = nullptr; // (gpu_'s)
 };
 
 struct ScreenBatch {

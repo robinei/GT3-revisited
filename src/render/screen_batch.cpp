@@ -21,10 +21,10 @@ bool SpriteTexture::create(SDL_Renderer* r, GpuContext* gpu, int w, int h, const
         Uploader up(gpu->device());
         gpu_ = up.texture_rgba(u32(w), u32(h), rgba, false);
         if (!up.submit() && gpu_) {
-            SDL_ReleaseGPUTexture(gpu->device(), gpu_);
+            gpu->release_texture(gpu_);
             gpu_ = nullptr;
         }
-        if (gpu_) device_ = gpu->device();
+        if (gpu_) ctx_ = gpu;
         else LOG_WARN("Sprite texture %dx%d: %s", w, h, SDL_GetError());
     }
     return valid();
@@ -32,8 +32,8 @@ bool SpriteTexture::create(SDL_Renderer* r, GpuContext* gpu, int w, int h, const
 
 void SpriteTexture::release() {
     if (sdl_) SDL_DestroyTexture(sdl_);
-    if (gpu_ && device_) SDL_ReleaseGPUTexture(device_, gpu_);
-    sdl_ = nullptr, gpu_ = nullptr, device_ = nullptr;
+    if (gpu_ && ctx_) ctx_->release_texture(gpu_);
+    sdl_ = nullptr, gpu_ = nullptr, ctx_ = nullptr;
 }
 
 void ScreenBatch::add(const SpriteTexture* texture, const Vertex* vertices, size_t count, const u32* indices,
