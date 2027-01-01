@@ -106,7 +106,9 @@ SDL_GPUTexture* GpuContext::create_target(int w, int h) {
     return gpu3d().create_texture(unsigned(w), unsigned(h), 1, true);
 }
 
-// No command buffers: GXM's draws go out as they are made. (A batch's draws and blurs are one frame's scenes.)
+// No command buffers: GXM's calls write the context's ring buffers as they are made, and the GPU runs the scenes later, in
+// the order they were begun (a scene's fragments after it ends, each scene's after the one before). A batch's draws are
+// that frame's scenes; what the CPU rewrites waits on the frames' fences (Gpu3D: release_later, cycling).
 SDL_GPUCommandBuffer* GpuContext::begin_batch() { return reinterpret_cast<SDL_GPUCommandBuffer*>(this); }
 void GpuContext::submit_batch(SDL_GPUCommandBuffer*) {}
 void GpuContext::wait_idle() { gpu3d().device().finish(); }

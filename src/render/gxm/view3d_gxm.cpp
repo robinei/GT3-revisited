@@ -55,6 +55,11 @@ void View3D::release_target() {
     wrapper_ = nullptr;
     gpu3d().release_texture(color_);
     color_ = nullptr;
+    for (Offscreen& o : offscreen_) {
+        ctx_.forget_target(o.color);
+        gpu3d().release_texture(o.color);
+        o = {};
+    }
     composed_ = {};
     drawn_.drawn = false;
     accum_count_ = 0;
@@ -208,9 +213,28 @@ SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawI
     return cube_;
 }
 
-SDL_GPUTexture* View3D::render_offscreen(int, int, int, const Mat4&, const Mat4&, const Vec3&, const std::vector<DrawItem>&,
-                                         const DrawOptions&) {
-    return nullptr;
+// As the desktop's: a scene on the slot's own target, cleared to opt.clear. (The wet road's and GT4's road reflection
+// buffers, their blur passes reading the other slot: GXM's scenes run in order, so a slot drawn over after another
+// scene sampled it needs no copy.)
+SDL_GPUTexture* View3D::render_offscreen(int slot, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
+                                         const std::vector<DrawItem>& items, const DrawOptions& opt) {
+    if (slot < 0 || slot >= 4 || w <= 0 || h <= 0) return nullptr;
+    Offscreen& o = offscreen_[slot];
+    if (!o.color || o.w != w || o.h != h) {
+        ctx_.forget_target(o.color);
+        gpu3d().release_texture(o.color);
+        o.color = gpu3d().create_texture(unsigned(w), unsigned(h), 1, true);
+        o.w = o.color ? w : 0, o.h = o.color ? h : 0, o.samples = 1;
+        if (!o.color) return nullptr;
+    }
+    DrawStats keep = stats_;
+    offscreen_w_ = w, offscreen_h_ = h;
+    const bool ok = scene_gxm(o.color, w, h, view, proj, eye, items, opt);
+    offscreen_w_ = offscreen_h_ = 0;
+    stats_ = keep;
+    if (!ok) return nullptr;
+    ctx_.note_target_drawn(o.color);
+    return o.color;
 }
 
 } // namespace gt3r::render
