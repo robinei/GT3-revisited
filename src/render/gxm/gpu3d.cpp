@@ -38,7 +38,14 @@ static_assert(sizeof(scene::Vertex) == 36, "compact_size assumes scene::Vertex's
 
 void compact_vertices(const void* scene_vertices, size_t count, CompactVertex* out) {
     const auto* in = static_cast<const scene::Vertex*>(scene_vertices);
-    auto to_s8 = [](float v) { return s8(std::lround(std::clamp(v, -1.0f, 1.0f) * 127.0f)); };
+    // lround's result (half away from zero) without its call, which the ARMv7 has no instruction for: every float agrees.
+    auto to_s8 = [](float v) {
+        const float t = std::clamp(v, -1.0f, 1.0f) * 127.0f;
+        int i = int(t);
+        const float f = t - float(i); // (exact)
+        i += int(f >= 0.5f) - int(f <= -0.5f);
+        return s8(i);
+    };
     for (size_t i = 0; i < count; ++i) {
         CompactVertex c;
         std::memcpy(c.pos, in[i].pos, sizeof c.pos);
