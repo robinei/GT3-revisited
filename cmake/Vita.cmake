@@ -68,3 +68,8 @@ string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -lSceGxm_stub -lSceDisplay_stub -lS
 # Defaults for what the Vita has no use or no library for (still overridable on the command line).
 set(GT3R_HTTP OFF CACHE BOOL "HTTP for RetroAchievements and the GameBanana mod browser")
 set(GT3R_SHADER_MODS OFF CACHE BOOL "Compile shader mods' GLSL at runtime (glslang, SPIRV-Cross)")
+
+# The renderer's SDL_GPU device, which has no Vita backend: its classes' GPU halves are the Vita's own, in src/render/gxm
+# (docs/VITA.md in GT4 Revisited, "The native 3D"). A regex of the sources the CMakeLists leave out of the engine.
+set(GT3R_VITA_DESKTOP_GPU_SOURCES
+    "/src/render/(gpu_context|view3d|gamma_pass|cinema_pass|mod_shaders|gpu_gles)\\.cpp$")

@@ -915,6 +915,11 @@ private:
     // flush_last when a draw reads last_ or is about to overwrite color_); last_cycle_ is that draw's.
     bool last_pending_ = false, last_cycle_ = true;
     void flush_last(SDL_GPUCommandBuffer* cmd);
+#if defined(__vita__)
+    // The Vita's one scene of a picture (render/gxm/view3d_gxm.cpp).
+    bool scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
+                   const std::vector<DrawItem>& items, const DrawOptions& opt);
+#endif
     // Photo mode's running mean (DrawOptions::accumulate): accum_count_ pictures of
     // accum_w_ x accum_h_ in the corner of a target-sized texture.
     SDL_GPUTexture* accum_ = nullptr;

@@ -1,6 +1,9 @@
 #pragma once
 // The calls View3D::encode makes on a render pass, so that a device without SDL_GPU can take them as its own: each is
 // SDL_GPU's call of the same name, inline.
+#if defined(__vita__)
+#include "render/gxm/pass_encoder_gxm.h" // (the Vita's, on GXM)
+#else
 #include "base/bytes.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -31,3 +34,4 @@ private:
 };
 
 } // namespace gt3r::render
+#endif
