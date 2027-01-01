@@ -6,6 +6,7 @@
 #include "render/view3d_internal.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace gt3r::render {
@@ -154,38 +155,63 @@ public:
     PassEncoder(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)
         : gpu_(gxm::gpu3d()), device_(gpu_.device()), ctx_(device_.context()), frame_(device_.frame()) {}
 
+    // The pipeline's state, each part set only where it differs from what this encoder last set: most of a scene's
+    // pipelines differ in their programs alone, which the draw sets (its own choice of them, and only when they change).
     void bind_pipeline(SDL_GPUGraphicsPipeline* p) {
         pipe_ = p;
-        if (!p) return;
-        sceGxmSetFragmentProgram(ctx_, p->fragment);
-        fragment_ = p->fragment;
-        vertex_ = nullptr; // (set at the next draw, for the bound indices' width)
-        sceGxmSetCullMode(ctx_, p->cull);
-        sceGxmSetFrontDepthFunc(ctx_, p->depth_func);
-        sceGxmSetFrontDepthWriteEnable(ctx_, p->depth_write);
-        sceGxmSetFrontDepthBias(ctx_, p->bias_factor, p->bias_units);
-        sceGxmSetFrontStencilFunc(ctx_, p->stencil_func, p->stencil_fail, p->depth_fail, p->stencil_pass, p->stencil_compare,
-                                  p->stencil_write);
+        if (!p || null_) return;
+        if (!known_ || p->cull != cull_) sceGxmSetCullMode(ctx_, p->cull), cull_ = p->cull;
+        if (!known_ || p->depth_func != depth_func_) sceGxmSetFrontDepthFunc(ctx_, p->depth_func), depth_func_ = p->depth_func;
+        if (!known_ || p->depth_write != depth_write_)
+            sceGxmSetFrontDepthWriteEnable(ctx_, p->depth_write), depth_write_ = p->depth_write;
+        if (!known_ || p->bias_factor != bias_factor_ || p->bias_units != bias_units_)
+            sceGxmSetFrontDepthBias(ctx_, p->bias_factor, p->bias_units), bias_factor_ = p->bias_factor, bias_units_ = p->bias_units;
+        if (!known_ || p->stencil_func != stencil_func_ || p->stencil_fail != stencil_fail_ || p->depth_fail != depth_fail_ ||
+            p->stencil_pass != stencil_pass_ || p->stencil_compare != stencil_compare_ || p->stencil_write != stencil_write_) {
+            sceGxmSetFrontStencilFunc(ctx_, p->stencil_func, p->stencil_fail, p->depth_fail, p->stencil_pass, p->stencil_compare,
+                                      p->stencil_write);
+            stencil_func_ = p->stencil_func, stencil_fail_ = p->stencil_fail, depth_fail_ = p->depth_fail;
+            stencil_pass_ = p->stencil_pass, stencil_compare_ = p->stencil_compare, stencil_write_ = p->stencil_write;
+        }
+        known_ = true;
     }
-    void set_stencil_reference(u8 ref) { sceGxmSetFrontStencilRef(ctx_, ref); }
+    void set_stencil_reference(u8 ref) {
+        if (!null_) sceGxmSetFrontStencilRef(ctx_, ref);
+    }
+    // A unit is set only when its texture or sampler differs from the unit's last (View3D::encode sends all three of a
+    // three-sampler draw when any one changes). The descriptor with the sampler's modes is kept on the texture
+    // (SDL_GPUTexture::bound): made again only for another sampler or after the texture's own words changed.
     void bind_samplers(const SDL_GPUTextureSamplerBinding* b, u32 n) {
         for (u32 i = 0; i < n; ++i) {
             SDL_GPUTexture* t = b[i].texture;
             if (!t) continue;
-            SceGxmTexture g = t->gxm; // (the sampler's modes live in the texture's words)
-            if (const SDL_GPUSampler* s = b[i].sampler) {
+            t->last_frame = frame_;
+            if (i == 0) tex_w_ = float(t->width), tex_h_ = float(t->height);
+            const SDL_GPUSampler* s = b[i].sampler;
+            if (i < kUnits) {
+                if (unit_texture_[i] == t && unit_sampler_[i] == s) continue;
+                unit_texture_[i] = t, unit_sampler_[i] = s;
+            }
+            if (null_) continue;
+            if (!s) {
+                sceGxmSetFragmentTexture(ctx_, i, &t->gxm);
+                continue;
+            }
+            const unsigned levels = t->levels > 1 && gpu_.trilinear() ? t->levels : 1; // (one: no blend of levels)
+            if (t->bound_sampler != s || t->bound_levels != levels || std::memcmp(&t->bound_from, &t->gxm, sizeof t->gxm) != 0) {
+                SceGxmTexture g = t->gxm; // (the sampler's modes live in the texture's words)
                 sceGxmTextureSetUAddrMode(&g, s->u);
                 sceGxmTextureSetVAddrMode(&g, s->v);
                 sceGxmTextureSetMinFilter(&g, s->min);
                 sceGxmTextureSetMagFilter(&g, s->mag);
-                sceGxmTextureSetMipFilter(&g, t->levels > 1 && gpu_.trilinear() ? s->mip : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                sceGxmTextureSetMipFilter(&g, levels > 1 ? s->mip : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                t->bound = g, t->bound_from = t->gxm, t->bound_sampler = s, t->bound_levels = levels;
             }
-            if (i == 0) tex_w_ = float(t->width), tex_h_ = float(t->height);
-            sceGxmSetFragmentTexture(ctx_, i, &g);
-            t->last_frame = frame_;
+            sceGxmSetFragmentTexture(ctx_, i, &t->bound);
         }
     }
     void push_vertex_uniforms(u32 slot, const void* data, u32 size) {
+        if (null_) return;
         const void* m = uniforms(data, size);
         if (!m) return;
         sceGxmSetVertexUniformBuffer(ctx_, slot, m);
@@ -202,6 +228,7 @@ public:
         }
     }
     void push_fragment_uniforms(u32 slot, const void* data, u32 size) {
+        if (null_) return;
         if (slot == 0 && gpu_.intent()) {
             // The Fast stages' block: only the intent programs read it, as their own (buffer 1).
             if (size == 48 || size == 80) {
@@ -235,7 +262,7 @@ public:
         if (indices) indices->last_frame = frame_;
     }
     void draw(u32 count, u32 instances, u32 first, s32 vertex_offset) {
-        if (!pipe_ || !vertices_ || !indices_ || !vertices_->data || !indices_->data || instances != 1) return;
+        if (!pipe_ || !vertices_ || !indices_ || !vertices_->data || !indices_->data || instances != 1 || null_) return;
         SceGxmVertexProgram* vp = index32_ ? pipe_->vertex32 : pipe_->vertex16;
         unsigned vertex_slot = pipe_->vertex_slot, fragment_slot = pipe_->fragment_slot;
         // The Fast stage (with the intent programs, every stage they draw) without the lighting programs this draw does
@@ -244,7 +271,8 @@ public:
             const int k = lit_mode_ < 0.5f ? 0 : flat_ ? 2 : 1;
             if (SceGxmVertexProgram* lean = pipe_->lean[k][index32_ ? 1 : 0]) vp = lean, vertex_slot = pipe_->lean_slot[k];
         }
-        if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp;
+        // (The stream again with another program: its streams are the program's.)
+        if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp, stream_ = nullptr;
         // The intent Plain and Opaque stages' program for a texture region, where the draw has one: its bounds are in
         // texels of the texture bound now.
         SceGxmFragmentProgram* fp = pipe_->fragment;
@@ -255,7 +283,8 @@ public:
         if (fp != fragment_) sceGxmSetFragmentProgram(ctx_, fp), fragment_ = fp;
         gpu_.count_draw(vertex_slot, fragment_slot, count / 3);
         const size_t stride = vertices_->vertices ? sizeof(gxm::CompactVertex) : 0;
-        sceGxmSetVertexStream(ctx_, 0, static_cast<const u8*>(vertices_->data) + ptrdiff_t(vertex_offset) * ptrdiff_t(stride));
+        const u8* const stream = static_cast<const u8*>(vertices_->data) + ptrdiff_t(vertex_offset) * ptrdiff_t(stride);
+        if (stream != stream_) sceGxmSetVertexStream(ctx_, 0, stream), stream_ = stream;
         sceGxmDraw(ctx_, pipe_->primitive, index32_ ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16,
                    static_cast<const u8*>(indices_->data) + size_t(first) * (index32_ ? 4u : 2u), count);
     }
@@ -280,9 +309,33 @@ private:
     gxm::Device& device_;
     SceGxmContext* ctx_;
     uint64_t frame_;
+    // GT3R_GXM_NULL=1 (through args.txt's --env): no GXM call is made and no block built or copied, so the `Frames:`
+    // line's draw time is View3D::encode's own work; the difference from a run without it is this encoder's and GXM's.
+    const bool null_ = null_encoder();
+    static bool null_encoder() {
+        static const bool on = [] {
+            const char* e = std::getenv("GT3R_GXM_NULL");
+            return e && *e == '1';
+        }();
+        return on;
+    }
     SDL_GPUGraphicsPipeline* pipe_ = nullptr;
+    // What this encoder has set on the context (nothing is known of it before: the 2D renderer and the encoders before
+    // this one leave their own). The programs and the stream: none until the first draw sets them.
+    bool known_ = false;
+    SceGxmCullMode cull_ = SCE_GXM_CULL_NONE;
+    SceGxmDepthFunc depth_func_ = SCE_GXM_DEPTH_FUNC_ALWAYS;
+    SceGxmDepthWriteMode depth_write_ = SCE_GXM_DEPTH_WRITE_DISABLED;
+    int bias_factor_ = 0, bias_units_ = 0;
+    SceGxmStencilFunc stencil_func_ = SCE_GXM_STENCIL_FUNC_ALWAYS;
+    SceGxmStencilOp stencil_fail_ = SCE_GXM_STENCIL_OP_KEEP, depth_fail_ = SCE_GXM_STENCIL_OP_KEEP, stencil_pass_ = SCE_GXM_STENCIL_OP_KEEP;
+    u8 stencil_compare_ = 0, stencil_write_ = 0;
+    static constexpr u32 kUnits = 3;
+    SDL_GPUTexture* unit_texture_[kUnits] = {};
+    const SDL_GPUSampler* unit_sampler_[kUnits] = {};
     SceGxmVertexProgram* vertex_ = nullptr;
     SceGxmFragmentProgram* fragment_ = nullptr;
+    const u8* stream_ = nullptr;
     // With the intent programs: FragmentUniforms as last pushed (full_: the fragment block is one), whether it has a
     // texture region and the texture size its intent block was made for; the texture bound; the lights' material has no
     // specular term.

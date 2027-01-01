@@ -34,6 +34,11 @@ struct SDL_GPUTexture {
     gt3r::render::gxm::Pool* depth_pool = nullptr;
     void* depth_data = nullptr;
     uint64_t last_frame = 0; // the last frame whose draws used it (0: none)
+    // `gxm` with a sampler's modes, as a draw last bound it (render/gxm/pass_encoder_gxm.h): kept while the sampler, the
+    // texture's own words (bound_from) and the levels it blends (bound_levels) stay the same.
+    SceGxmTexture bound{}, bound_from{};
+    const SDL_GPUSampler* bound_sampler = nullptr;
+    unsigned bound_levels = 0;
 };
 
 struct SDL_GPUBuffer {
