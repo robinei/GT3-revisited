@@ -6,11 +6,13 @@
 #if defined(__vita__)
 
 #include "base/log.h"
+#include "render/gxm/debug_font.h"
 #include "render/gxm/renderer2d.h"
 
 #include <SDL3/SDL.h>
 
 #include <cstring>
+#include <vector>
 
 using gt3r::render::gxm::Renderer2D;
 using gt3r::render::gxm::RenderView;
@@ -19,6 +21,7 @@ using gt3r::render::gxm::Texture2D;
 namespace {
 
 Renderer2D* g_renderer = nullptr;
+Texture2D* g_debug_font = nullptr; // SDL_RenderDebugText's glyphs, made at its first use
 
 bool mine(const SDL_Renderer* r) { return g_renderer && r == reinterpret_cast<const SDL_Renderer*>(g_renderer); }
 bool mine(const SDL_Texture* t) { return g_renderer && t && g_renderer->owns(t); }
@@ -75,6 +78,7 @@ REAL(SDL_Renderer*, SDL_CreateRenderer, SDL_Window* window, const char* name) {
 
 REAL(void, SDL_DestroyRenderer, SDL_Renderer* r) {
     if (!mine(r)) return __real_SDL_DestroyRenderer(r);
+    g_debug_font = nullptr; // (with the renderer's textures)
     g_renderer->destroy();
     delete g_renderer;
     g_renderer = nullptr;
@@ -367,10 +371,34 @@ REAL(bool, SDL_RenderGeometry, SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex
     return true;
 }
 
+// SDL's debug text: its 8x8 font in an atlas laid out as SDL's (14 glyphs a row, each with a pixel of space around it),
+// in the draw colour, a glyph every 8 units (SDL_render.c: SDL_RenderDebugText, DrawDebugCharacter).
 REAL(bool, SDL_RenderDebugText, SDL_Renderer* r, float x, float y, const char* s) {
     if (!mine(r)) return __real_SDL_RenderDebugText(r, x, y, s);
-    static bool said = false;
-    if (!said) said = true, LOG_INFO("gxm 2D: SDL_RenderDebugText is not drawn");
+    constexpr int kPerRow = 14, kCell = 10, kGlyphs = 190;
+    if (!g_debug_font) {
+        constexpr int w = kPerRow * kCell, h = (kGlyphs / kPerRow + 1) * kCell;
+        std::vector<Uint32> px(size_t(w) * h, 0);
+        for (int g = 0; g < kGlyphs; ++g)
+            for (int iy = 0; iy < 8; ++iy)
+                for (int ix = 0; ix < 8; ++ix)
+                    if (gt3r::render::gxm::kDebugFont[g * 8 + iy] & (1 << ix))
+                        px[size_t((g / kPerRow) * kCell + 1 + iy) * w + size_t((g % kPerRow) * kCell + 1 + ix)] = 0xFFFFFFFFu;
+        g_debug_font = g_renderer->create_texture(SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (!g_debug_font) return false;
+        g_renderer->update_texture(g_debug_font, nullptr, px.data(), w * 4);
+        g_debug_font->scale = SDL_SCALEMODE_NEAREST;
+        g_debug_font->blend = SDL_BLENDMODE_BLEND;
+    }
+    g_debug_font->color = g_renderer->draw_color;
+    float cx = x;
+    for (Uint32 c; (c = SDL_StepUTF8(&s, nullptr)) != 0; cx += 8) {
+        if (c <= 32 || (c >= 127 && c <= 160)) continue;
+        const Uint32 g = c > 255 ? kGlyphs - 1 : c < 127 ? c - 33 : c - 67;
+        const SDL_FRect src{float((g % kPerRow) * kCell + 1), float((g / kPerRow) * kCell + 1), 8, 8};
+        const SDL_FRect dst{cx, y, 8, 8};
+        g_renderer->texture(g_debug_font, &src, &dst, 0.0, nullptr, SDL_FLIP_NONE);
+    }
     return true;
 }
 
