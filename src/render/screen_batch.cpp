@@ -72,6 +72,38 @@ void submit_2d(SDL_Renderer* r, const ScreenBatch& b) {
     SDL_BlendMode prev = SDL_BLENDMODE_NONE;
     SDL_GetRenderDrawBlendMode(r, &prev);
     std::vector<SDL_Vertex> sv;
+#if defined(__vita__)
+    // The draw's vertices once, under its indices once for each pass: the same triangles in the same order as below,
+    // in one call. (The race's lamp glows are some 7,000 indices over 4,000 vertices, drawn twice; the Vita's renderer
+    // turns each vertex it is given into its own, so this is a quarter of that work.)
+    std::vector<int> si;
+    for (const ScreenBatch::Draw& d : b.draws) {
+        const u32 end = std::min<u32>(d.first + d.count, u32(b.idx.size()));
+        if (d.first >= end || d.passes <= 0) continue;
+        u32 lo = b.idx[d.first], hi = lo;
+        for (u32 i = d.first; i < end; ++i) lo = std::min(lo, b.idx[i]), hi = std::max(hi, b.idx[i]);
+        if (hi >= b.verts.size() || hi - lo < 2) continue; // (under three vertices: no area)
+        sv.resize(hi - lo + 1);
+        for (u32 i = lo; i <= hi; ++i) {
+            const ScreenBatch::Vertex& v = b.verts[i];
+            SDL_Vertex& o = sv[i - lo];
+            o.position = {v.x, v.y};
+            o.color = {v.rgba[0], v.rgba[1], v.rgba[2], v.rgba[3]};
+            o.tex_coord = {v.u, v.v};
+        }
+        si.clear();
+        for (int p = 0; p < d.passes; ++p)
+            for (u32 i = d.first; i < end; ++i) si.push_back(int(b.idx[i] - lo));
+        SDL_Texture* t = d.texture ? d.texture->sdl() : nullptr;
+        const SDL_BlendMode mode = d.blend == BlendMode::Alpha ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_ADD;
+        if (t) SDL_SetTextureBlendMode(t, mode);
+        SDL_SetRenderDrawBlendMode(r, mode);
+        SDL_RenderGeometry(r, t, sv.data(), int(sv.size()), si.data(), int(si.size()));
+        if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_ADD);
+    }
+    SDL_SetRenderDrawBlendMode(r, prev);
+    return;
+#endif
     for (const ScreenBatch::Draw& d : b.draws) {
         sv.clear();
         for (u32 i = d.first; i < d.first + d.count && i < b.idx.size(); ++i) {

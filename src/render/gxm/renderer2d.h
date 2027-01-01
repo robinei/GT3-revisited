@@ -150,6 +150,7 @@ private:
     unsigned vertex_cap_ = 0, index_cap_ = 0, vertex_start_ = 0, vertex_end_ = 0, index_start_ = 0, index_end_ = 0;
     std::vector<Point> clip_in_, clip_out_, geometry_points_, piece_points_;
     std::vector<uint16_t> geometry_indices_, piece_indices_;
+    std::vector<uint8_t> triangle_where_; // (emit_triangles: each triangle against the clip)
     unsigned max_scenes_ = 0;
 
     SceGxmFragmentProgram* fragment_program(Kind kind, SDL_BlendMode blend);

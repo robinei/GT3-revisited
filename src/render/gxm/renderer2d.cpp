@@ -494,6 +494,44 @@ void Renderer2D::emit_triangles(const State& s, const Point* points, unsigned po
         append(points, point_count, indices, index_count);
         return;
     }
+    // Some of it crosses the clip. Many triangles (a mesh with a corner off the screen): their points go in once, and
+    // the triangles follow in their order, those inside by their indices and those across the edge as their cut pieces.
+    // Worth it when most points are used; a few triangles, or a mesh mostly outside, go one by one below.
+    enum : uint8_t { kOut, kIn, kAcross };
+    const auto where = [&](const Point& a, const Point& b, const Point& c) -> uint8_t {
+        const float tx0 = std::min({a.x, b.x, c.x}), tx1 = std::max({a.x, b.x, c.x});
+        const float ty0 = std::min({a.y, b.y, c.y}), ty1 = std::max({a.y, b.y, c.y});
+        if (tx1 <= clip.x || ty1 <= clip.y || tx0 >= clip.x + clip.w || ty0 >= clip.y + clip.h) return kOut;
+        return tx0 >= clip.x && ty0 >= clip.y && tx1 <= clip.x + clip.w && ty1 <= clip.y + clip.h ? kIn : kAcross;
+    };
+    if (index_count >= 48) {
+        triangle_where_.resize(index_count / 3);
+        unsigned in = 0, across = 0;
+        for (unsigned i = 0; i + 2 < index_count; i += 3) {
+            const uint8_t w = where(points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]);
+            triangle_where_[i / 3] = w;
+            in += w == kIn, across += w == kAcross;
+        }
+        if (in + across == 0) return;
+        const unsigned vertex_count = point_count + 7 * across, out_indices = 3 * in + 15 * across;
+        if (6 * in >= point_count && vertex_count <= 65535) {
+            begin_draw(s, vertex_count, out_indices);
+            if (!vertices_) return;
+            const unsigned base = vertex_end_ - vertex_start_;
+            append(points, point_count, nullptr, 0);
+            for (unsigned i = 0; i + 2 < index_count; i += 3) {
+                const uint8_t w = triangle_where_[i / 3];
+                if (w == kIn) {
+                    uint16_t* idx = indices_ + index_end_;
+                    for (unsigned k = 0; k < 3; ++k) idx[k] = uint16_t(base + indices[i + k]);
+                    index_end_ += 3;
+                } else if (w == kAcross) {
+                    emit_clipped_triangle(points[indices[i]], points[indices[i + 1]], points[indices[i + 2]], clip);
+                }
+            }
+            return;
+        }
+    }
     for (unsigned i = 0; i + 2 < index_count; i += 3) {
         const Point& a = points[indices[i]];
         const Point& b = points[indices[i + 1]];
@@ -705,6 +743,13 @@ void Renderer2D::geometry(Texture2D* t, const SDL_Vertex* vertices, int vertex_c
         for (int i = 0; i < vertex_count; ++i) geometry_points_[size_t(i)] = point(vertices[i]);
         geometry_indices_.resize(size_t(count - count % 3));
         for (size_t i = 0; i < geometry_indices_.size(); ++i) geometry_indices_[i] = uint16_t(indices ? indices[i] : int(i));
+        // Whole while it is a few chunks' worth (the race's lamp glows: some 4,000 vertices under 14,000 indices, which
+        // in pieces were copied out vertex by index): begin_draw takes a chunk of its size.
+        if (geometry_indices_.size() <= 4 * kChunkIndices) {
+            emit_triangles(s, geometry_points_.data(), unsigned(geometry_points_.size()), geometry_indices_.data(),
+                           unsigned(geometry_indices_.size()));
+            return;
+        }
         // In pieces the ring's chunks hold.
         for (size_t at = 0; at < geometry_indices_.size(); at += kChunkIndices - kChunkIndices % 3) {
             const size_t n = std::min<size_t>(kChunkIndices - kChunkIndices % 3, geometry_indices_.size() - at);
