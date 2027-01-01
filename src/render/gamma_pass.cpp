@@ -13,19 +13,6 @@
 
 namespace gt3r::render {
 
-float parse_gamma(std::string_view text) {
-    const std::string s(text);
-    char* end = nullptr;
-    const float g = std::strtof(s.c_str(), &end);
-    if (end == s.c_str() || !std::isfinite(g)) return 1.0f;
-    return std::clamp(g, kGammaMin, kGammaMax);
-}
-
-bool drawing_to_window(SDL_Renderer* r) {
-    SDL_Texture* t = SDL_GetRenderTarget(r);
-    return !t || t == SDL_GetPointerProperty(SDL_GetRendererProperties(r), kWindowTargetProperty, nullptr);
-}
-
 GammaPass::GammaPass(GpuContext& ctx) : ctx_(ctx), renderer_(ctx.renderer2d()) {}
 
 GammaPass::~GammaPass() {
