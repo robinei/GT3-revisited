@@ -51,11 +51,17 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     auto& vis = vis_;
     vis.clear();
     stats_ = {};
+    // The guard band's planes, made again only for another pair of planes (the items mostly share one): GuardBand's test.
+    std::optional<GuardBand> band;
+    float band_near = 0, band_far = 0;
     auto no_clip_ok = [&](const DrawItem& it, const Vec3& center, float radius) {
         if (it.background || it.helper) return true;
         const float far = item_far(it, opt);
-        if (guard_on_ && it.guard_band)
-            return inside_guard_band(view_proj, center, radius, opt.guard_near / clip_scale(it), far);
+        if (guard_on_ && it.guard_band) {
+            const float near_w = opt.guard_near / clip_scale(it);
+            if (!band || band_near != near_w || band_far != far) band.emplace(view_proj, near_w, far), band_near = near_w, band_far = far;
+            return band->inside(center, radius);
+        }
         if (far <= 0) return true;
         if (clip_scale(it) != 1.0f) return false;
         const float w = view_proj.at(3, 0) * center.x + view_proj.at(3, 1) * center.y +
