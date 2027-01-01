@@ -16,6 +16,22 @@
 
 namespace gt3r::render {
 
+// How View3D::encode takes a primitive's passes (its own account there): blended (and the depth-only and alpha-only
+// passes, which follow the blended ones before them in model order), one of GS AFAIL RGB_ONLY's two halves, a car
+// reflection over a cut-out; and what keeps an opaque primitive of an in-order run at its place in model order.
+inline bool prim_blended(const scene::Primitive& p) {
+    return (p.flags & (scene::kAlphaBlend | scene::kAdditive | scene::kMultiplyDest | scene::kAlphaOnly | scene::kDepthOnly)) != 0;
+}
+inline bool prim_split(const scene::Primitive& p) {
+    return (p.flags & (scene::kAlphaFailBlend | scene::kAlphaTest)) == (scene::kAlphaFailBlend | scene::kAlphaTest);
+}
+inline bool prim_hole_split(const scene::Primitive& p) {
+    constexpr u32 kReflection = scene::kAdditive | scene::kEnvironmentMap | scene::kUnlit;
+    return (p.flags & kReflection) == kReflection && p.under_ref >= 0 && p.under_alpha > 0;
+}
+constexpr u32 kPrimUnsortable = scene::kNoDepthWrite | scene::kCoplanarOverlay | scene::kDestAlphaTest | scene::kGlass |
+                                scene::kAlphaOnly | scene::kDepthOnly | scene::kFrameAlpha;
+
 struct RtModelSource;
 struct RtModelBlas;
 struct RtBlasBuild;
@@ -134,6 +150,31 @@ public:
         // the state it set for the first. Made when the model is (compute_primitive_states); a mesh handed out to be
         // changed (mutable_mesh) has none.
         std::vector<u32> primitive_state;
+        // Parallel to `primitives`, or empty (made and dropped with primitive_state): what View3D::encode's scenery
+        // buckets read of a primitive in place of the primitive itself, a fifth of its size.
+        struct Plan {
+            enum Kind : u8 {
+                Solid,   // opaque, its place among the run's solid draws free: into its state's bucket
+                Ordered, // opaque, at its place in model order (kPrimUnsortable)
+                Split,   // blended: prim_split
+                Hole,    // blended: prim_hole_split
+                Blended, // blended, whole
+            };
+            u32 first = 0, count = 0; // scene::Primitive::first_index and index_count
+            u32 state = 0;            // primitive_state
+            float alpha_ref = -1;     // scene::Primitive::alpha_ref
+            s32 texture = -1;         // scene::Primitive::texture
+            u8 kind = Solid;
+            bool alpha_test = false; // scene::kAlphaTest
+            bool operator==(const Plan&) const = default;
+        };
+        std::vector<Plan> plan;
+        // With `plan`: the model's count of states (primitive_state: 1 to this, in the order the buckets are drawn:
+        // by what sets a draw's pipeline, then its texture), and whether any of the mesh's primitives is blended.
+        // (A mesh handed out to be changed has no plan: what the plan keeps of it is then asked of the mesh itself.)
+        u32 plan_states = 0;
+        bool plan_blended = false;
+        bool plan_id = false; // with `plan`: `transform` is the identity
         bool operator==(const MeshInfo&) const = default;
     };
     struct TextureInfo {
@@ -186,7 +227,8 @@ public:
     const std::vector<MeshInfo>& meshes() const { return meshes_; }
     MeshInfo* mutable_mesh(size_t mesh_index) {
         note_gpu_change(); // (what the caller does with it is not seen)
-        if (mesh_index < meshes_.size()) meshes_[mesh_index].primitive_state.clear(); // (its primitives may change)
+        if (mesh_index < meshes_.size()) // (its primitives may change)
+            meshes_[mesh_index].primitive_state.clear(), meshes_[mesh_index].plan.clear();
         return mesh_index < meshes_.size() ? &meshes_[mesh_index] : nullptr;
     }
     // Replaces geometry from already-flattened buffers and precomputed MeshInfos (skips assemble() and sqrt() bounds).

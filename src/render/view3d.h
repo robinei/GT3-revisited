@@ -781,6 +781,27 @@ private:
     };
     std::vector<SortPrim> opaque_sort_;
     std::vector<SortPrim> opaque_order_;
+    std::vector<SortPrim> opaque_scratch_; // (sort_opaque's other half)
+    // encode's scenery buckets (its account there): a bucket's indices in runs, each naming the next; the buckets of
+    // the run being drawn, in the order they were met; each (item, state, variant)'s bucket, none (~0) between runs;
+    // the buckets' keys and numbers, sorted.
+    struct BucketSeg {
+        u32 first, count;
+        s32 vertex_offset;
+        u32 next;
+    };
+    struct Bucket {
+        u32 key, slot;
+        u32 first, last;  // its runs (BucketSeg)
+        u32 vis_i;        // its first primitive: the mesh (vis_), its indices' count, its number, SortPrim::flags
+        u32 first_count;
+        u16 prim_i;
+        u8 flags;
+    };
+    std::vector<BucketSeg> bucket_segs_;
+    std::vector<Bucket> buckets_;
+    std::vector<u32> bucket_heads_;
+    std::vector<u64> bucket_order_;
     struct FastPipeSlot {
         u64 key = ~0ull;
         SDL_GPUGraphicsPipeline* pipe = nullptr;

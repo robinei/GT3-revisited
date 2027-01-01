@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 // View3D::encode: the draws of a pass, the state each needs set only where it changes. (view3d.cpp: the passes.)
@@ -11,6 +12,25 @@
 namespace gt3r::render {
 
 using namespace view3d_internal;
+
+namespace {
+
+// The scenery's buckets (View3D::encode's in-order runs): on the Vita unless GT3R_SCENERY_BUCKETS=0 (args.txt's --env),
+// elsewhere only with GT3R_SCENERY_BUCKETS=1 (to compare the two ways: the buckets draw a run's solid primitives in
+// another order).
+bool scenery_buckets() {
+    static const bool on = [] {
+        const char* e = std::getenv("GT3R_SCENERY_BUCKETS");
+#if defined(__vita__)
+        return !(e && *e == '0');
+#else
+        return e && *e == '1';
+#endif
+    }();
+    return on;
+}
+
+} // namespace
 
 void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Mat4& view, const Mat4& proj,
                     const Vec3& eye, const std::vector<DrawItem>& items, const DrawOptions& opt, Items which,
@@ -116,10 +136,11 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                 return false;
             return no_clip_ok(it, m.center, m.radius);
         };
+        const bool item_id = mat4_is_id(item.transform);
         for_each_mesh(item, [&](size_t mi) {
             const GpuModel::MeshInfo& mesh = model->meshes()[mi];
             if (lod >= 0 && mesh.lod != lod) return;
-            const Placed m = place(item, mesh, eye);
+            const Placed m = place(item, mesh, eye, item_id);
             if (culled(item, m, opt, planes, view)) {
                 ++stats_.meshes_culled;
                 return;
@@ -134,7 +155,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                 vis.push_back({&item, &mesh, m.world, m.dist, m.scale});
                 vis.back().prepass = which != Items::ModDepth && prepass_ok(item, m);
                 vis.back().no_clip = no_clip_ok(item, m.center, m.radius);
-                vis.back().is_id = mat4_is_id(m.world);
+                vis.back().is_id = m.is_id || mat4_is_id(m.world);
                 return;
             }
             // A spinning modelled rim: copies turned about the item's x axis, as many as its size on
@@ -358,16 +379,19 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // clear, a glass's (blended as coverage): its cover bit. 7 and 8: a glass's coverage again at the end
     // (PipelineKey::cover_alpha), where nothing covers the picture.
     // The alpha test of primitive pi (p) can never fail at `aref`: its texels' least alpha times its vertices' is above it.
-    auto alpha_always_passes = [&](const Visible& v, const scene::Primitive& p, size_t pi, float aref) {
+    auto alpha_always_passes_of = [&](const Visible& v, int texture, size_t pi, float aref) {
         u8 tex_min = 255;
-        if (p.texture >= 0) {
-            const GpuModel::TextureInfo& ti = v.item->model->textures()[size_t(p.texture)];
+        if (texture >= 0) {
+            const GpuModel::TextureInfo& ti = v.item->model->textures()[size_t(texture)];
             if (ti.has_texture())
                 tex_min = (!ti.dynamic && pi < v.mesh->primitive_tex_min_alpha.size()) ? v.mesh->primitive_tex_min_alpha[pi]
                                                                                         : ti.min_alpha;
         }
         const u8 vert_min = pi < v.mesh->primitive_min_alpha.size() ? v.mesh->primitive_min_alpha[pi] : u8(0);
         return (float(tex_min) * float(vert_min)) * (1.0f / 65025.0f) > aref + 0.004f;
+    };
+    auto alpha_always_passes = [&](const Visible& v, const scene::Primitive& p, size_t pi, float aref) {
+        return alpha_always_passes_of(v, p.texture, pi, aref);
     };
     // Whether none of primitive pi's triangles is clipped at the guard band or GT3's far plane (PipelineKey::no_discard):
     // as the sort found it (pre_flags), the mesh's own answer, the guard band's listing (`clip_it`: its range there), or
@@ -410,6 +434,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         float aref = 0;
         PipelineKey key;
     } last_prim;
+    bool prim_queued = false; // draw_prim_one drew its primitive (set there; the buckets ask)
     auto draw_prim_one = [&](const Visible& v, const scene::Primitive& p, int half, u8 pre_flags = 0) {
         if (p.index_count == 0) return;
         const size_t pi = size_t(&p - v.mesh->primitives.data());
@@ -430,6 +455,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                 pending = {first, p.index_count, voff, instances};
             }
             stats_.triangles += p.index_count / 3 * instances;
+            prim_queued = true;
         };
         // The triangles GT3 clips at the guard band: their pieces (upload_clipped), in place of the
         // ones the draw leaves out (model.vert).
@@ -1065,21 +1091,14 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             draw_prim_one(v, p, 6);
     };
     // (Depth-only passes too: they follow the blended passes before them in model order.)
-    auto prim_blended = [](const scene::Primitive& p) {
-        return (p.flags & (scene::kAlphaBlend | scene::kAdditive | scene::kMultiplyDest | scene::kAlphaOnly |
-                           scene::kDepthOnly)) != 0;
-    };
-    auto split = [](const scene::Primitive& p) {
-        return (p.flags & (scene::kAlphaFailBlend | scene::kAlphaTest)) == (scene::kAlphaFailBlend | scene::kAlphaTest);
-    };
+    // (render/gpu_model.h has the three: GpuModel::MeshInfo::Plan keeps their answers.)
+    auto prim_blended = [](const scene::Primitive& p) { return render::prim_blended(p); };
+    auto split = [](const scene::Primitive& p) { return prim_split(p); };
     // A car reflection over an alpha-tested pass, weighted where that pass's texels failed (a
     // wheel arch cut out of a side panel). GT3 draws the body's passes before the wheels: the
     // hole wrote no depth, so the wheels behind it cover what the reflection put there (public
     // issue 364). The hole is drawn with the item's opaque passes, before the items after it.
-    auto hole_split = [](const scene::Primitive& p) {
-        constexpr u32 kReflection = scene::kAdditive | scene::kEnvironmentMap | scene::kUnlit;
-        return (p.flags & kReflection) == kReflection && p.under_ref >= 0 && p.under_alpha > 0;
-    };
+    auto hole_split = [](const scene::Primitive& p) { return prim_hole_split(p); };
     // DrawItem::model_order: every pass of the item in model order, at its place in the list.
     auto model_order = [](const Visible& v) { return v.item->model_order && v.item->alpha >= 1.0f; };
     bool solid = opt.wire != WireMode::Only;
@@ -1088,7 +1107,18 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     for (const Visible& v : vis)
         if (v.item->background && solid)
             for (const scene::Primitive& p : v.mesh->primitives) draw_prim(v, p);
+    const bool buckets_on = scenery_buckets();
     auto draw_blended = [&](const Visible& v) {
+        // (With the mesh's plan: only its blended primitives are read, the same ones in the same order.)
+        if (buckets_on && v.item->alpha >= 1.0f && v.mesh->plan.size() == v.mesh->primitives.size()) {
+            using Plan = GpuModel::MeshInfo::Plan;
+            if (!v.mesh->plan_blended || model_order(v)) return;
+            const auto& plan = v.mesh->plan;
+            for (size_t pi = 0; pi < plan.size(); ++pi)
+                if (plan[pi].kind >= Plan::Split)
+                    draw_prim(v, v.mesh->primitives[pi], plan[pi].kind == Plan::Split ? 2 : plan[pi].kind == Plan::Hole ? 4 : 0);
+            return;
+        }
         for (const scene::Primitive& p : v.mesh->primitives)
             if ((prim_blended(p) || v.item->alpha < 1.0f) && !model_order(v))
                 draw_prim(v, p, v.item->alpha < 1.0f ? 0 : split(p) ? 2 : hole_split(p) ? 4 : 0);
@@ -1175,11 +1205,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                     }
                     return 7;
                 };
-                constexpr u32 kUnsortable = scene::kNoDepthWrite | scene::kCoplanarOverlay | scene::kDestAlphaTest |
-                                            scene::kGlass | scene::kAlphaOnly | scene::kDepthOnly | scene::kFrameAlpha;
-                for (size_t k = run; k <= run_end; ++k) {
+                constexpr u32 kUnsortable = kPrimUnsortable;
+                auto prepare = [&](size_t k) {
                     const Visible& vk = vis[k];
-                    if (vk.item->background || vk.item->alpha < 1.0f || model_order(vk)) continue;
+                    if (vk.item->background || vk.item->alpha < 1.0f || model_order(vk)) return;
                     const GpuModel* mdl = vk.item->model;
                     const u64 mr = do_sort ? model_rank(mdl) : 0ull;
                     const bool item_sortable = !vk.item->wheel_blur && !vk.item->gs_bilinear && !vk.item->half_samples &&
@@ -1235,12 +1264,177 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                         const u8 pf = u8(1u | (p_no_clip ? 2u : 0u) | (atest ? 4u : 0u));
                         sorted.push_back({sk, u32(k), u16(pi), 0, pf});
                     }
-                }
+                };
+                // The buckets (scenery_buckets): a mesh's solid primitives by its plan, each into the bucket of its
+                // item, state and the two answers that choose among a state's pipelines (unclipped, alpha test on): every
+                // primitive of a bucket draws with the state of its first. What `prepare` would send to `sorted`, in
+                // another order; the rest of the plan as `prepare` has it. Not the meshes whose draws differ by more
+                // than their state (a transform, the guard band's pieces) or without a plan: those through `prepare`.
+                const bool buckets = buckets_on && ctx_.scenery_sort() && !osp_pass_;
+                constexpr u32 kNone = ~0u;
+                constexpr int kBucketItems = 8;
+                const DrawItem* bucket_items[kBucketItems]{};
+                u32 bucket_slots[kBucketItems]{}, bucket_slot_end = 0;
+                int bucket_item_count = 0, bucket_item = -1;
+                auto& segs = bucket_segs_;
+                auto& bucket_list = buckets_;
+                auto& heads = bucket_heads_;
+                auto to_buckets = [&](size_t k) {
+                    using Plan = GpuModel::MeshInfo::Plan;
+                    const Visible& vk = vis[k];
+                    const DrawItem& it = *vk.item;
+                    const GpuModel::MeshInfo& mesh = *vk.mesh;
+                    const auto& plan = mesh.plan;
+                    if (it.background || it.alpha < 1.0f || model_order(vk) || plan.empty() || plan.size() != mesh.primitives.size() ||
+                        !vk.is_id || vk.copies != 0 || it.helper || (guard_on_ && it.guard_band) || it.wheel_blur ||
+                        it.gs_bilinear || it.half_samples || it.fade < 1.0f || it.wet_stencil || it.texture ||
+                        mesh.plan_states == 0 || mesh.plan_states >= (1u << 24) || plan.size() > 0xFFFFu)
+                        return false;
+                    if (bucket_item < 0 || bucket_items[bucket_item] != &it) {
+                        int found = -1;
+                        for (int r = 0; r < bucket_item_count && found < 0; ++r)
+                            if (bucket_items[r] == &it) found = r;
+                        if (found < 0) {
+                            if (bucket_item_count == kBucketItems) return false;
+                            found = bucket_item_count++;
+                            bucket_items[found] = &it, bucket_slots[found] = bucket_slot_end;
+                            bucket_slot_end += mesh.plan_states * 4;
+                            if (heads.size() < bucket_slot_end) heads.resize(bucket_slot_end, kNone);
+                        }
+                        bucket_item = found;
+                    }
+                    const u32 slots = bucket_slots[bucket_item];
+                    const u32 index_base = mesh.index_offset;
+                    const s32 voff = it.model->draw_vertex_offset(mesh);
+                    const size_t spheres = mesh.primitive_spheres.size();
+                    const u32 variant_clip = vk.no_clip ? 1u : 0u;
+                    // prim_culled's answer (no far plane of the guard band's here), from the planes the mesh's own sphere
+                    // reaches across alone: a primitive's sphere cannot lie beyond one the whole mesh is inside of. With
+                    // DrawOptions::sample_cull: prim_culled itself.
+                    int cull_planes[6], cull_count = 0;
+                    if (!sampled_w && opt.frustum_cull && plan.size() > 1) {
+                        const Vec3 c = mesh.center; // (the mesh is where the model has it: vk.is_id)
+                        const float r = mesh.radius * vk.scale;
+                        for (int q = 0; q < 6; ++q)
+                            if (planes[q][0] * c.x + planes[q][1] * c.y + planes[q][2] * c.z + planes[q][3] < r) cull_planes[cull_count++] = q;
+                    }
+                    auto culled_here = [&](size_t pi) {
+                        if (sampled_w) return prim_culled(vk, pi, 0.0f);
+                        if (cull_count == 0) return false;
+                        const GpuModel::MeshInfo::Sphere& ps = mesh.primitive_spheres[pi];
+                        const float nr = -(ps.radius * vk.scale + 1e-3f); // (sphere_outside_frustum's margin)
+                        for (int q = 0; q < cull_count; ++q) {
+                            const float* p = planes[cull_planes[q]];
+                            if (p[0] * ps.center.x + p[1] * ps.center.y + p[2] * ps.center.z + p[3] < nr) return true;
+                        }
+                        return false;
+                    };
+                    for (size_t pi = 0; pi < plan.size(); ++pi) {
+                        const Plan& r = plan[pi];
+                        if (r.kind >= Plan::Split) {
+                            if (r.kind == Plan::Split) ordered.push_back({0, u32(k), u16(pi), 1});
+                            else if (r.kind == Plan::Hole) ordered.push_back({0, u32(k), u16(pi), 3});
+                            continue;
+                        }
+                        if (pi < spheres && culled_here(pi)) continue;
+                        if (r.kind == Plan::Ordered) {
+                            ordered.push_back({0, u32(k), u16(pi), 0});
+                            continue;
+                        }
+                        if (r.count == 0) continue;
+                        const bool atest = r.alpha_test &&
+                                           !alpha_always_passes_of(vk, r.texture, pi, r.alpha_ref >= 0 ? r.alpha_ref : opt.alpha_ref);
+                        const u32 variant = variant_clip | (atest ? 2u : 0u);
+                        const u32 slot = slots + (r.state - 1) * 4 + variant;
+                        const u32 first = index_base + r.first;
+                        if (heads[slot] == kNone) {
+                            // (Its key: the draws that discard nothing first, then by item and state.)
+                            const u32 key = (variant == 1 ? 0u : 1u << 31) | u32(bucket_item) << 28 | (r.state - 1) << 2 | variant;
+                            heads[slot] = u32(bucket_list.size());
+                            bucket_list.push_back({key, slot, u32(segs.size()), u32(segs.size()), u32(k), r.count, u16(pi),
+                                                   u8(1u | (variant_clip ? 2u : 0u) | (atest ? 4u : 0u))});
+                            segs.push_back({first, r.count, voff, kNone});
+                            continue;
+                        }
+                        Bucket& b = bucket_list[heads[slot]];
+                        BucketSeg& last = segs[b.last];
+                        if (last.first + last.count == first && last.vertex_offset == voff) {
+                            last.count += r.count;
+                            continue;
+                        }
+                        last.next = u32(segs.size());
+                        b.last = u32(segs.size());
+                        segs.push_back({first, r.count, voff, kNone});
+                    }
+                    return true;
+                };
+                // A bucket: its first primitive as any other (draw_prim_one sets the state), then the rest of its indices.
+                auto draw_buckets = [&] {
+                    auto& order = bucket_order_;
+                    order.clear();
+                    for (size_t b = 0; b < bucket_list.size(); ++b) order.push_back(u64(bucket_list[b].key) << 32 | b);
+                    std::sort(order.begin(), order.end());
+                    for (const u64 o : order) {
+                        const Bucket& b = bucket_list[u32(o)];
+                        const Visible& vb = vis[b.vis_i];
+                        prim_queued = false;
+                        draw_prim_one(vb, vb.mesh->primitives[b.prim_i], 0, b.flags);
+                        if (!prim_queued) continue; // (no pipeline for it yet: nothing of the bucket is drawn)
+                        u32 skip = b.first_count;
+                        for (u32 s = b.first; s != kNone; s = segs[s].next) {
+                            const BucketSeg& seg = segs[s];
+                            const u32 first = seg.first + skip, count = seg.count - skip;
+                            skip = 0;
+                            if (count == 0) continue;
+                            if (pending.count > 0 && pending.first + pending.count == first &&
+                                pending.vertex_offset == seg.vertex_offset && pending.instances == 1)
+                                pending.count += count;
+                            else {
+                                flush();
+                                pending = {first, count, seg.vertex_offset, 1};
+                            }
+                            stats_.triangles += count / 3;
+                        }
+                    }
+                    for (const Bucket& b : bucket_list) heads[b.slot] = kNone;
+                    bucket_list.clear();
+                    segs.clear();
+                };
+                for (size_t k = run; k <= run_end; ++k)
+                    if (!buckets || !to_buckets(k)) prepare(k);
+                if (buckets) draw_buckets();
                 if (do_sort) {
-                    std::sort(sorted.begin(), sorted.end(), [](const SortPrim& a, const SortPrim& b) {
-                        if (a.key != b.key) return a.key < b.key;
-                        return a.vis_i != b.vis_i ? a.vis_i < b.vis_i : a.prim_i < b.prim_i;
-                    });
+                    // By (key, mesh, primitive). The list is made in mesh and primitive order, and a key's low 16
+                    // bits are its mesh's place, so a stable sort by the keys' bits 34 and up gives that order: three
+                    // counting passes of ten bits, a sixth of std::sort's work on a city course's 1,500 primitives.
+                    // Short lists, and keys that use other bits or meshes past 65,535, take std::sort.
+                    u64 used = 0;
+                    for (const SortPrim& s : sorted) used |= s.key;
+                    if (sorted.size() >= 64 && run_end < 0x10000 && !(used & 0x3FFFF0000ull)) {
+                        auto& other = opaque_scratch_;
+                        other.resize(sorted.size());
+                        SortPrim* from = sorted.data();
+                        SortPrim* to = other.data();
+                        const size_t n = sorted.size();
+                        for (int shift = 34; shift < 64; shift += 10) {
+                            if (!((used >> shift) & 0x3FF)) continue; // (all zero there)
+                            u32 at[1024] = {};
+                            for (size_t q = 0; q < n; ++q) ++at[(from[q].key >> shift) & 0x3FF];
+                            u32 sum = 0;
+                            for (u32& a : at) {
+                                const u32 c = a;
+                                a = sum, sum += c;
+                            }
+                            for (size_t q = 0; q < n; ++q) to[at[(from[q].key >> shift) & 0x3FF]++] = from[q];
+                            std::swap(from, to);
+                        }
+                        if (from != sorted.data()) sorted.swap(other);
+                    } else {
+                        std::sort(sorted.begin(), sorted.end(), [](const SortPrim& a, const SortPrim& b) {
+                            if (a.key != b.key) return a.key < b.key;
+                            return a.vis_i != b.vis_i ? a.vis_i < b.vis_i : a.prim_i < b.prim_i;
+                        });
+                    }
                 }
                 for (const SortPrim& s : sorted) draw_prim_one(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], 0, s.flags);
                 for (const SortPrim& s : ordered) draw_prim(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], s.half);

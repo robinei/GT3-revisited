@@ -155,11 +155,13 @@ struct Placed {
     Vec3 center;
     float radius = 0, dist = 0;
     float scale = 1; // the world transform's largest axis scale
+    bool is_id = false; // `world` is known to be the identity (place: the item's and the mesh's both are)
 };
-inline Placed place(const DrawItem& item, const GpuModel::MeshInfo& mesh, const Vec3& eye) {
+// (`item_id`: the item's transform is the identity, asked once for all its meshes.)
+inline Placed place(const DrawItem& item, const GpuModel::MeshInfo& mesh, const Vec3& eye, bool item_id) {
     Placed m;
-    const bool mesh_id = mat4_is_id(mesh.transform);
-    const bool item_id = mat4_is_id(item.transform);
+    const bool mesh_id = mesh.plan.empty() ? mat4_is_id(mesh.transform) : mesh.plan_id; // (kept with the plan)
+    m.is_id = mesh_id && item_id;
     m.world = mesh_id ? item.transform : (item_id ? mesh.transform : (item.transform * mesh.transform));
     m.center = (mesh_id && item_id) ? mesh.center : m.world.transform_point(mesh.center);
     if (!mesh_id || !item_id) {
@@ -173,6 +175,9 @@ inline Placed place(const DrawItem& item, const GpuModel::MeshInfo& mesh, const 
     m.radius = mesh.radius * m.scale;
     m.dist = length(m.center - eye);
     return m;
+}
+inline Placed place(const DrawItem& item, const GpuModel::MeshInfo& mesh, const Vec3& eye) {
+    return place(item, mesh, eye, mat4_is_id(item.transform));
 }
 
 

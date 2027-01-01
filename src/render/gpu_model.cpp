@@ -349,6 +349,7 @@ bool GpuModel::update_geometry_raw(const std::vector<scene::Vertex>& verts, cons
     std::vector<MeshInfo> before; // (for same_update)
     if (ctx_->scene_still()) before.swap(meshes_);
     meshes_ = std::move(meshes);
+    for (MeshInfo& m : meshes_) m.plan.clear(); // (the caller's own account of its meshes: no plan was made of these)
     index_baked_ = false;
     index16_ = false; // (u32 indices, as update_geometry)
     return upload_geometry(verts, indices, before);

@@ -200,6 +200,40 @@ void compute_primitive_states(std::vector<GpuModel::MeshInfo>& meshes) {
             m.primitive_state[pi] = id;
         }
     }
+    // The states numbered again in the order View3D::encode draws its buckets: by what sets a draw's pipeline (its
+    // culling, texture region, lighting, doubled colour, own fog), then its texture, then as first met.
+    std::vector<std::pair<u64, u32>> order(seen.size());
+    for (size_t i = 0; i < seen.size(); ++i) {
+        const scene::Primitive& p = seen[i];
+        const u64 cull = (p.flags & scene::kDoubleSided) ? 0 : 1;
+        const u64 region = p.texture >= 0 && (p.uv_region[2] > p.uv_region[0] || p.uv_region[3] > p.uv_region[1]) ? 1 : 0;
+        const u64 lit = (p.flags & scene::kUnlit) ? 0 : p.material.valid ? 1 : 2;
+        const u64 doubled = (p.flags & scene::kVertexColor2x) ? 1 : 0;
+        const u64 fog = p.fog_own ? 1 : 0;
+        order[i] = {cull << 24 | region << 23 | lit << 21 | doubled << 20 | fog << 19 | u64(u16(p.texture + 1)), u32(i)};
+    }
+    std::sort(order.begin(), order.end());
+    std::vector<u32> number(seen.size());
+    for (size_t i = 0; i < order.size(); ++i) number[order[i].second] = u32(i) + 1;
+    for (GpuModel::MeshInfo& m : meshes) {
+        m.plan.resize(m.primitives.size());
+        m.plan_states = u32(seen.size());
+        m.plan_blended = false;
+        m.plan_id = m.transform == Mat4::identity();
+        for (size_t pi = 0; pi < m.primitives.size(); ++pi) {
+            const scene::Primitive& p = m.primitives[pi];
+            const u32 state = number[m.primitive_state[pi] - 1];
+            m.primitive_state[pi] = state;
+            GpuModel::MeshInfo::Plan& r = m.plan[pi];
+            using Plan = GpuModel::MeshInfo::Plan;
+            r.first = p.first_index, r.count = p.index_count, r.state = state;
+            r.alpha_ref = p.alpha_ref, r.texture = p.texture, r.alpha_test = (p.flags & scene::kAlphaTest) != 0;
+            r.kind = prim_blended(p) ? (prim_split(p) ? Plan::Split : prim_hole_split(p) ? Plan::Hole : Plan::Blended)
+                     : (p.flags & kPrimUnsortable) ? Plan::Ordered
+                                                   : Plan::Solid;
+            m.plan_blended = m.plan_blended || prim_blended(p);
+        }
+    }
 }
 
 } // namespace gpu_model_internal
@@ -322,6 +356,8 @@ void GpuModel::set_primitive_range(size_t mesh_index, size_t prim_index, u32 fir
     note_gpu_change();
     p.first_index = first_index;
     p.index_count = index_count;
+    if (auto& plan = meshes_[mesh_index].plan; prim_index < plan.size()) // (MeshInfo::Plan keeps the two)
+        plan[prim_index].first = first_index, plan[prim_index].count = index_count;
 }
 
 void GpuModel::set_primitive_index_count(size_t mesh_index, size_t prim_index, u32 index_count) {
