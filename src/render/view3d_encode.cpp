@@ -482,13 +482,13 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const size_t pi = size_t(&p - v.mesh->primitives.data());
         const bool guard = guard_on_ && v.item->guard_band;
         // Per-primitive clip check: if the mesh touched the guard band, upload_clipped already marked
-        // every primitive with any visible vertex outside the guard band in `clipped_`.
-        auto clip_it = clipped_.end();
+        // every primitive with any visible vertex outside the guard band (clipped()).
+        const ClipRange* clip_it = nullptr;
         bool prim_no_clip = (pre_flags & 1u) ? ((pre_flags & 2u) != 0) : v.no_clip;
         if (!(pre_flags & 1u) && !prim_no_clip && !key.clipped) {
             if (guard && !v.item->late && v.item->model->geometry()) {
-                if (!clipped_.empty()) clip_it = clipped_.find({v.item, v.mesh, pi});
-                if (clip_it == clipped_.end()) prim_no_clip = true;
+                clip_it = clipped(v.item, v.mesh, pi);
+                if (!clip_it) prim_no_clip = true;
             } else if (!guard && pi < v.mesh->primitive_spheres.size()) {
                 const float far = item_far(*v.item, opt);
                 if (far <= 0) {
@@ -598,9 +598,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         // The triangles GT3 clips at the guard band: their pieces (upload_clipped), in place of the
         // ones the draw leaves out (model.vert).
         auto draw_clipped = [&] {
-            if (!guard || clipped_.empty()) return;
-            const auto it = clip_it != clipped_.end() ? clip_it : clipped_.find({v.item, v.mesh, pi});
-            if (it == clipped_.end() || it->second.count == 0) return;
+            if (!guard || clip_meshes_.empty()) return;
+            const ClipRange* const it = clip_it ? clip_it : clipped(v.item, v.mesh, pi);
+            if (!it || it->count == 0) return;
             PipelineKey clip_key = key;
             clip_key.clipped = true;
             clip_key.no_discard = false;
@@ -609,7 +609,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             flush();
             enc.bind_buffers(clip_.vb, clip_.ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
             bound_model = nullptr; // the next mesh binds its own buffers again
-            enc.draw(it->second.count, 1, it->second.first, 0);
+            enc.draw(it->count, 1, it->first, 0);
             ++stats_.draw_calls;
         };
         // Zero-sampler, zero-UBO fast path (no_color_frag / alpha_zero_frag): skips all uniform/sampler work.
@@ -1137,8 +1137,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                         }
                         bool p_no_clip = vk.no_clip;
                         if (!p_no_clip && guard && !vk.item->late && mdl->geometry()) {
-                            if (clipped_.empty() || clipped_.find({vk.item, vk.mesh, pi}) == clipped_.end())
-                                p_no_clip = true;
+                            if (!clipped(vk.item, vk.mesh, pi)) p_no_clip = true;
                         }
                         bool atest = (p.flags & scene::kAlphaTest) != 0;
                         if (atest && alpha_always_passes(vk, p, pi, p.alpha_ref >= 0 ? p.alpha_ref : opt.alpha_ref))

@@ -9,7 +9,25 @@
 #include <cmath>
 #include <cstring>
 
+// 32-bit ARM with NEON (the Vita): the compiler makes no vector loop of single floats there (NEON's are not IEEE's to it
+// without -funsafe-math-optimizations), so the guard band's loops over vertices are written with NEON below. Other
+// targets keep the plain loops, which their compilers vectorize.
+#if defined(__ARM_NEON) && defined(__arm__)
+#include <arm_neon.h>
+#define GT3R_CLIP_NEON 1
+#endif
+
 namespace gt3r::render::view3d_internal {
+
+#if defined(GT3R_CLIP_NEON)
+// a > b in each lane, as the instruction itself: GCC's vcgtq_f32 and vcltq_f32 are plain vector comparisons, which it
+// takes apart into four scalar ones for the same reason.
+inline uint32x4_t neon_gt(float32x4_t a, float32x4_t b) {
+    uint32x4_t r;
+    __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+#endif
 
 
 // The depth targets' clear: the far plane (the depth is reversed, see render::perspective).
@@ -257,18 +275,80 @@ inline bool inside_guard_band(const Mat4& vp, const Vec3& c, float r, float near
     return GuardBand(vp, near_w, far_w).inside(c, r);
 }
 
-// upload_clipped's vertices in clip space (x, y, w) and GT3's VU flags for them: 0x40 outside the
-// guard band (with a margin), then bits 0-5 the planes the vertex is beyond (+x, -x, +y, -y, far,
-// near); 0 inside. Over vertices [lo, end) of positions in runs (px, py, pz), written in runs too,
-// without branches so the compiler makes it a vector loop. Each vertex's arithmetic is the same
-// expression as ever (the same rounding, and the same FMA contraction where the compiler makes one).
+// find_clipped's vertices in clip space (x, y, w) and GT3's VU flags for them: 0x40 outside the guard band (with a
+// margin), and bits 0-5 the planes of the screen the vertex is beyond (+x, -x, +y, -y, far, near: screen_flags' bits
+// of the same x, y and w, whether it is outside the guard band or not). Over vertices [lo, end) of positions in runs
+// (px, py, pz), written in runs too, without branches so the compiler makes it a vector loop. Each vertex's arithmetic
+// is the same expression as ever (the same rounding, and the same FMA contraction where the compiler makes one).
 struct ClipXform {
     float m00, m01, m02, m03, m10, m11, m12, m13, m30, m31, m32, m33;
     float near_w, far_w, near_guard, far_guard;
 };
+#if defined(GT3R_CLIP_NEON)
+// Four vertices at q0, q1, q2 (x, y, z): the products and sums in the plain loop's order, each rounded (vmla is not
+// fused, as the VFP's is not).
+struct ClipXformNeon {
+    float32x4_t m00, m01, m02, m03, m10, m11, m12, m13, m30, m31, m32, m33;
+    float32x4_t near_w, far_w, near_guard, far_guard, margin;
+    uint32x4_t far_on;
+    explicit ClipXformNeon(const ClipXform& x)
+        : m00(vdupq_n_f32(x.m00)), m01(vdupq_n_f32(x.m01)), m02(vdupq_n_f32(x.m02)), m03(vdupq_n_f32(x.m03)),
+          m10(vdupq_n_f32(x.m10)), m11(vdupq_n_f32(x.m11)), m12(vdupq_n_f32(x.m12)), m13(vdupq_n_f32(x.m13)),
+          m30(vdupq_n_f32(x.m30)), m31(vdupq_n_f32(x.m31)), m32(vdupq_n_f32(x.m32)), m33(vdupq_n_f32(x.m33)),
+          near_w(vdupq_n_f32(x.near_w)), far_w(vdupq_n_f32(x.far_w)), near_guard(vdupq_n_f32(x.near_guard)),
+          far_guard(vdupq_n_f32(x.far_guard)), margin(vdupq_n_f32(1.0f - 1e-4f)),
+          far_on(vdupq_n_u32(x.far_w > 0 ? 0xFFFFFFFFu : 0u)) {}
+    // The four flags, a byte each, in a u32 (the first vertex's lowest).
+    u32 four(float32x4_t q0, float32x4_t q1, float32x4_t q2, float32x4_t& cx, float32x4_t& cy, float32x4_t& cw) const {
+        cx = vaddq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(m00, q0), m01, q1), m02, q2), m03);
+        cy = vaddq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(m10, q0), m11, q1), m12, q2), m13);
+        cw = vaddq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(m30, q0), m31, q1), m32, q2), m33);
+        const float32x4_t w2 = vmulq_f32(vaddq_f32(cw, cw), margin);
+        const float32x4_t aw = vabsq_f32(cw), naw = vnegq_f32(aw);
+        const uint32x4_t out = vorrq_u32(vorrq_u32(neon_gt(near_guard, cw), neon_gt(vabsq_f32(cx), w2)),
+                                         vorrq_u32(neon_gt(vabsq_f32(cy), w2), vandq_u32(far_on, neon_gt(cw, far_guard))));
+        // A bit a comparison (each all ones or none), the flag's highest first: every step shifts the bits so far up by
+        // one and puts the next comparison's in below them.
+        uint32x4_t bits = vshrq_n_u32(out, 31);
+        bits = vsliq_n_u32(neon_gt(near_w, cw), bits, 1);
+        bits = vsliq_n_u32(vandq_u32(far_on, neon_gt(cw, far_w)), bits, 1);
+        bits = vsliq_n_u32(neon_gt(naw, cy), bits, 1);
+        bits = vsliq_n_u32(neon_gt(cy, aw), bits, 1);
+        bits = vsliq_n_u32(neon_gt(naw, cx), bits, 1);
+        bits = vsliq_n_u32(neon_gt(cx, aw), bits, 1);
+        const uint16x4_t h = vmovn_u32(bits);
+        return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(h, h))), 0);
+    }
+};
+#endif
 inline void clip_transform(const ClipXform& x, const float* __restrict px, const float* __restrict py,
                     const float* __restrict pz, float* __restrict cxs, float* __restrict cys, float* __restrict cws,
                     u8* __restrict flags, size_t lo, size_t end) {
+#if defined(GT3R_CLIP_NEON)
+    // Four at a time; the last one to three through buffers of four, so a vertex's result does not depend on where
+    // in a run it is (find_clipped may do a vertex again).
+    const ClipXformNeon n(x);
+    size_t k = lo;
+    float32x4_t cx, cy, cw;
+    for (; k + 4 <= end; k += 4) {
+        const u32 f = n.four(vld1q_f32(px + k), vld1q_f32(py + k), vld1q_f32(pz + k), cx, cy, cw);
+        vst1q_f32(cxs + k, cx), vst1q_f32(cys + k, cy), vst1q_f32(cws + k, cw);
+        std::memcpy(flags + k, &f, 4);
+    }
+    if (k < end) {
+        const size_t left = end - k;
+        float q[3][4] = {}, c[3][4];
+        std::memcpy(q[0], px + k, left * sizeof(float));
+        std::memcpy(q[1], py + k, left * sizeof(float));
+        std::memcpy(q[2], pz + k, left * sizeof(float));
+        const u32 f = n.four(vld1q_f32(q[0]), vld1q_f32(q[1]), vld1q_f32(q[2]), cx, cy, cw);
+        vst1q_f32(c[0], cx), vst1q_f32(c[1], cy), vst1q_f32(c[2], cw);
+        std::memcpy(cxs + k, c[0], left * sizeof(float));
+        std::memcpy(cys + k, c[1], left * sizeof(float));
+        std::memcpy(cws + k, c[2], left * sizeof(float));
+        std::memcpy(flags + k, &f, left);
+    }
+#else
     const float m00 = x.m00, m01 = x.m01, m02 = x.m02, m03 = x.m03;
     const float m10 = x.m10, m11 = x.m11, m12 = x.m12, m13 = x.m13;
     const float m30 = x.m30, m31 = x.m31, m32 = x.m32, m33 = x.m33;
@@ -286,9 +366,90 @@ inline void clip_transform(const ClipXform& x, const float* __restrict px, const
                         (far_on & u32(cw > far_guard));
         const u32 bits = u32(cx > aw) | u32(cx < -aw) << 1 | u32(cy > aw) << 2 | u32(cy < -aw) << 3 |
                          (far_on & u32(cw > far_w)) << 4 | u32(cw < near_w) << 5;
-        flags[k] = u8((0x40 | bits) & (0u - out));
+        flags[k] = u8(bits | out << 6);
     }
+#endif
 }
+
+// The least and greatest of `n` indices (n > 0).
+inline void index_range(const u32* ix, size_t n, u32& least, u32& greatest) {
+    u32 lo = ix[0], hi = ix[0];
+    size_t i = 1;
+#if defined(GT3R_CLIP_NEON)
+    if (n >= 8) {
+        uint32x4_t vlo = vld1q_u32(ix), vhi = vlo;
+        for (i = 4; i + 4 <= n; i += 4) {
+            const uint32x4_t v = vld1q_u32(ix + i);
+            vlo = vminq_u32(vlo, v), vhi = vmaxq_u32(vhi, v);
+        }
+        const uint32x2_t l2 = vmin_u32(vget_low_u32(vlo), vget_high_u32(vlo));
+        const uint32x2_t h2 = vmax_u32(vget_low_u32(vhi), vget_high_u32(vhi));
+        lo = std::min(vget_lane_u32(l2, 0), vget_lane_u32(l2, 1));
+        hi = std::max(vget_lane_u32(h2, 0), vget_lane_u32(h2, 1));
+    }
+#endif
+    for (; i < n; ++i) lo = std::min(lo, ix[i]), hi = std::max(hi, ix[i]);
+    least = lo, greatest = hi;
+}
+
+// Whether any of `n` flags (clip_transform's) has its 0x40: a vertex outside the guard band.
+inline bool any_outside(const u8* flags, size_t n) {
+    u32 any = 0;
+    for (size_t i = 0; i < n; ++i) any |= flags[i];
+    return (any & 0x40) != 0;
+}
+
+// find_clipped's tests of a primitive's sphere: GuardBand::inside and sphere_outside_frustum (with its default margin)
+// of the same planes, in that order, with the same arithmetic. 1: wholly inside the guard band; 2: not, and wholly
+// outside the frustum (asked only with `frustum`); 0: neither.
+struct SphereTests {
+    const GuardBand& band;
+    const float (*planes)[4];
+#if defined(GT3R_CLIP_NEON)
+    // The planes in three fours: the guard band's six (one that is not there always passes), then the frustum's six
+    // (its first two in the second four). A lane is set where the sphere's centre is less than its threshold from the
+    // plane: r times the plane's length for the guard band's, -(r + margin) for the frustum's.
+    float32x4_t x[3], y[3], z[3], w[3];
+    float32x4_t length0, length1; // the guard band's lengths (zero in the frustum's lanes)
+    SphereTests(const GuardBand& b, const float p[6][4]) : band(b), planes(p) {
+        float q[4][12], len[8] = {};
+        for (int k = 0; k < 6; ++k) {
+            const bool on = k < b.n;
+            for (int i = 0; i < 4; ++i) q[i][k] = on ? b.p[k][i] : (i == 3 ? 1.0f : 0.0f), q[i][6 + k] = p[k][i];
+            len[k] = on ? b.l[k] : 0.0f;
+        }
+        for (int v = 0; v < 3; ++v)
+            x[v] = vld1q_f32(q[0] + 4 * v), y[v] = vld1q_f32(q[1] + 4 * v), z[v] = vld1q_f32(q[2] + 4 * v),
+            w[v] = vld1q_f32(q[3] + 4 * v);
+        length0 = vld1q_f32(len), length1 = vld1q_f32(len + 4);
+    }
+    int operator()(const Vec3& c, float r, bool frustum) const {
+        const float32x4_t cx = vdupq_n_f32(c.x), cy = vdupq_n_f32(c.y), cz = vdupq_n_f32(c.z), rv = vdupq_n_f32(r);
+        const float32x4_t nr = vdupq_n_f32(-(r + 1e-3f));
+        const uint32x4_t in_band = vcombine_u32(vdup_n_u32(0xFFFFFFFFu), vdup_n_u32(0)); // the second four's first two
+        uint32x4_t lt[3];
+        for (int v = 0; v < 3; ++v) {
+            const float32x4_t d = vaddq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(x[v], cx), y[v], cy), z[v], cz), w[v]);
+            const float32x4_t t = v == 0 ? vmulq_f32(rv, length0) : v == 1 ? vbslq_f32(in_band, vmulq_f32(rv, length1), nr) : nr;
+            lt[v] = neon_gt(t, d);
+        }
+        // (a byte a lane: the guard band's in the first six, the frustum's in the next six)
+        const uint32x2_t lo = vreinterpret_u32_u8(vmovn_u16(vcombine_u16(vmovn_u32(lt[0]), vmovn_u32(lt[1]))));
+        const u32 first = vget_lane_u32(lo, 0), second = vget_lane_u32(lo, 1);
+        if (first == 0 && (second & 0x0000FFFFu) == 0) return 1;
+        if (!frustum) return 0;
+        const uint16x4_t hi = vmovn_u32(lt[2]);
+        const u32 third = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(hi, hi))), 0);
+        return (second & 0xFFFF0000u) != 0 || third != 0 ? 2 : 0;
+    }
+#else
+    SphereTests(const GuardBand& b, const float p[6][4]) : band(b), planes(p) {}
+    int operator()(const Vec3& c, float r, bool frustum) const {
+        if (band.inside(c, r)) return 1;
+        return frustum && sphere_outside_frustum(planes, c, r) ? 2 : 0;
+    }
+#endif
+};
 
 
 // The FIX of DrawOptions::picture_scale's multiply: min(255, 128 x scale); 128 (none) below 1.

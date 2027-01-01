@@ -690,33 +690,57 @@ private:
     // False when nothing could be uploaded (the static draws then keep every triangle).
     bool upload_clipped(SDL_GPUCommandBuffer* cmd, const Mat4& view, const Mat4& proj, const Vec3& eye,
                         const std::vector<DrawItem>& items, const DrawOptions& o);
-    // Its search, on the CPU: clip_corners_, clip_tris_ and clipped_ (view3d_shared.cpp).
+    // Its search, on the CPU: clip_corners_, clip_tris_ and the listed primitives, clipped() (view3d_shared.cpp).
     void find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, const std::vector<DrawItem>& items,
                       const DrawOptions& opt);
+    // A listed primitive's triangles in clip_tris_ (count 0: listed without pieces); first kNotClipped: not listed.
     struct ClipRange {
         u32 first = 0, count = 0;
     };
-    struct ClipKey {
+    static constexpr u32 kNotClipped = 0xFFFFFFFFu;
+    // The primitives find_clipped listed, by mesh: a mesh with any listed primitive has one ClipRange for each of its
+    // primitives in clip_prims_, from `first`. (No table keyed by primitive: the search lists a mesh's primitives
+    // together and encode asks for them mesh by mesh, so a lookup is two compares and an index, and a frame's search
+    // allocates nothing.)
+    struct ClipMesh {
         const DrawItem* item;
         const GpuModel::MeshInfo* mesh;
-        size_t prim;
-        bool operator==(const ClipKey&) const = default;
+        u32 first; // its primitives' ranges in clip_prims_
     };
-    struct ClipKeyHash {
-        size_t operator()(const ClipKey& k) const noexcept {
-            size_t h = reinterpret_cast<uintptr_t>(k.item) * 0x9e3779b97f4a7c15ull;
-            h ^= reinterpret_cast<uintptr_t>(k.mesh) * 0xbf58476d1ce4e5b9ull;
-            h ^= k.prim * 0x94d049bb133111ebull;
-            return h ^ (h >> (sizeof(size_t) * 4)); // half of size_t: 32 on 64-bit, 16 on 32-bit
+    std::vector<ClipMesh> clip_meshes_;
+    std::vector<ClipRange> clip_prims_;
+    // The last mesh asked for and where its ranges start (-1: none listed), so encode's runs of lookups for one mesh
+    // search clip_meshes_ once.
+    const DrawItem* clip_asked_item_ = nullptr;
+    const GpuModel::MeshInfo* clip_asked_mesh_ = nullptr;
+    ptrdiff_t clip_asked_first_ = -1;
+    // The range of a primitive find_clipped listed; null when it listed none for it. (A mesh an item draws twice is
+    // listed twice: the later listing answers, as the later entry of a table would.)
+    const ClipRange* clipped(const DrawItem* item, const GpuModel::MeshInfo* mesh, size_t prim) {
+        if (item != clip_asked_item_ || mesh != clip_asked_mesh_) {
+            clip_asked_item_ = item, clip_asked_mesh_ = mesh, clip_asked_first_ = -1;
+            for (size_t i = clip_meshes_.size(); i-- > 0;)
+                if (clip_meshes_[i].item == item && clip_meshes_[i].mesh == mesh) {
+                    clip_asked_first_ = ptrdiff_t(clip_meshes_[i].first);
+                    break;
+                }
         }
-    };
-    std::unordered_map<ClipKey, ClipRange, ClipKeyHash> clipped_;
+        if (clip_asked_first_ < 0) return nullptr;
+        const ClipRange* r = clip_prims_.data() + clip_asked_first_ + prim;
+        return r->first == kNotClipped ? nullptr : r;
+    }
+    void clear_clipped() {
+        clip_meshes_.clear(), clip_prims_.clear();
+        clip_asked_item_ = nullptr, clip_asked_mesh_ = nullptr, clip_asked_first_ = -1;
+    }
     std::vector<ClipVertex> clip_corners_;
     std::vector<u32> clip_tris_;
-    std::vector<float> clip_soa_; // upload_clipped's scratch: a mesh's vertices in clip space and positions, in runs
+    std::vector<float> clip_soa_; // find_clipped's scratch: a mesh's vertices in clip space and positions, in runs
     std::vector<u8> clip_outside_;
     struct ClipWalk {
-        u32 prim, lo, end; // a primitive upload_clipped walks; end > 0: its triangles' vertices lie in [lo, end)
+        u32 prim, lo, end; // a primitive find_clipped walks; end > 0: its triangles' vertices lie in [lo, end)
+        u32 count;         // its indices, in whole triangles
+        bool checked;      // an index may lie past the mesh's vertices: each triangle's are compared with their count
     };
     std::vector<ClipWalk> clip_walk_;
     struct Visible {

@@ -63,7 +63,10 @@ void clip_order(const float* const pos[3], int order[3]) {
 
 int guard_clip(const ClipPos v[3], float near, float far, ClipCorner out[kMaxClipCorners]) {
     if (screen_flags(v[0], near, far) & screen_flags(v[1], near, far) & screen_flags(v[2], near, far)) return 0;
-    Corner poly[kMaxClipCorners], next[kMaxClipCorners];
+    // (The polygon and the one the next plane leaves of it, in turn: no corner is copied back.)
+    Corner corners[2][kMaxClipCorners];
+    Corner* poly = corners[0];
+    Corner* next = corners[1];
     int n = 3;
     u32 any = 0;
     for (int i = 0; i < 3; ++i) {
@@ -78,7 +81,7 @@ int guard_clip(const ClipPos v[3], float near, float far, ClipCorner out[kMaxCli
         any = 0;
         for (int i = 0; i < n; ++i) {
             const Corner& c = poly[i];
-            const Corner& d = poly[(i + 1) % n];
+            const Corner& d = poly[i + 1 < n ? i + 1 : 0]; // (no division: the Vita's processor has none)
             if (m + 2 > kMaxClipCorners) return 0; // (a convex polygon gains one corner a plane)
             if (!(c.flags & bit)) next[m++] = c, any |= c.flags;
             if ((c.flags & bit) == (d.flags & bit)) continue;
@@ -95,7 +98,7 @@ int guard_clip(const ClipPos v[3], float near, float far, ClipCorner out[kMaxCli
         }
         if (m < 3) return 0;
         n = m;
-        for (int i = 0; i < n; ++i) poly[i] = next[i];
+        std::swap(poly, next);
     }
     // The strip: from the first corner, then alternately the last ones and the next ones.
     for (int i = 0, lo = 0, hi = n - 1; i < n; ++i) {

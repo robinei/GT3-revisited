@@ -52,7 +52,7 @@ bool View3D::upload_clipped(SDL_GPUCommandBuffer*, const Mat4& view, const Mat4&
         static bool warned = false;
         if (!warned) LOG_WARN("gxm 3D: no frame memory for %zu guard-band corners: drawn unclipped", clip_corners_.size());
         warned = true;
-        clipped_.clear();
+        clear_clipped();
         return false;
     }
     std::memcpy(v, clip_corners_.data(), vsize);

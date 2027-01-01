@@ -65,10 +65,10 @@ void View3D::composite(SDL_Renderer* renderer, const SDL_FRect& rect, const Draw
 }
 
 // The clipped triangles of the guard band (upload_clipped): found on the CPU into clip_corners_ and clip_tris_, with
-// their ranges in clipped_.
+// their ranges by primitive (clipped()).
 void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, const std::vector<DrawItem>& items,
                           const DrawOptions& opt) {
-    clipped_.clear();
+    clear_clipped();
     const Mat4 view_proj = proj * view;
     float planes[6][4];
     frustum_planes(view_proj, planes);
@@ -86,6 +86,7 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
         const float far_w = item_far(item, opt);
         const int lod = item_lod(item, opt);
         const GuardBand band(view_proj, near_w, far_w);
+        const SphereTests sphere(band, planes);
         const std::vector<GpuModel::MeshInfo>& meshes = model->meshes();
         for_each_mesh(item, [&](size_t mi) {
             const GpuModel::MeshInfo& mesh = meshes[mi];
@@ -99,14 +100,50 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
             const size_t first = size_t(mesh.vertex_offset);
             const size_t end = mi + 1 < meshes.size() ? size_t(meshes[mi + 1].vertex_offset) : g->vertices.size();
             if (end <= first || end > g->vertices.size()) return; // (no vertices: no triangle to clip)
-            const Mat4 mvp = view_proj * m.world;
             const size_t nv = end - first;
+            // The primitives to walk (those their spheres leave open), each with the run of vertices
+            // its triangles use when that run is about its own size: GT3's packets own their
+            // vertices, so neighbours' runs join and the vertices are transformed a run at a time.
+            auto& walk = clip_walk_;
+            walk.clear();
+            const size_t isz = g->indices.size();
+            bool singly = false; // a primitive's vertices are transformed as its triangles reach them
+            for (size_t pi = 0; pi < mesh.primitives.size(); ++pi) {
+                const scene::Primitive& p = mesh.primitives[pi];
+                // A primitive wholly inside (none of its triangles clipped), outside the frustum or wholly past the far
+                // plane (all culled; the primitive's own draw leaves them out too) needs nothing.
+                if (pi < mesh.primitive_spheres.size()) {
+                    const GpuModel::MeshInfo::Sphere& ps = mesh.primitive_spheres[pi];
+                    const Vec3 c = m.world.transform_point(ps.center);
+                    const float r = ps.radius * m.scale;
+                    if (sphere(c, r, opt.frustum_cull) != 0) continue;
+                    if (far_w > 0 && eye_depth(view, c) - r > far_w) continue;
+                }
+                // Its whole triangles, as many as the indices hold.
+                const size_t base = size_t(mesh.index_offset) + p.first_index;
+                const size_t nidx = (base < isz ? std::min<size_t>(p.index_count, isz - base) : 0) / 3 * 3;
+                ClipWalk w{u32(pi), 0, 0, u32(nidx), true};
+                if (nidx) {
+                    u32 lo, hi;
+                    index_range(g->indices.data() + base, nidx, lo, hi);
+                    w.checked = hi >= nv;
+                    hi = u32(std::min<size_t>(hi, nv - 1));
+                    if (lo <= hi && size_t(hi - lo) < nidx + 32) w.lo = lo, w.end = hi + 1;
+                    else singly = true;
+                    walk.push_back(w);
+                }
+            }
+            if (walk.empty()) return;
+            const Mat4 mvp = view_proj * m.world;
             // The vertices in clip space (x, y, w, in runs), and their positions: the geometry's own
             // runs (Geometry::positions), else copied here as the vertices are reached.
             const size_t all = g->vertices.size();
             const bool runs = g->positions.size() == 3 * all;
-            soa.resize(runs ? 3 * nv : 6 * nv);
-            outside.assign(nv, 0xFF); // 0xFF: not transformed yet; else clip_transform's flags
+            if (soa.size() < (runs ? 3 * nv : 6 * nv)) soa.resize(runs ? 3 * nv : 6 * nv);
+            // The flags of the vertices transformed singly start as 0xFF: not transformed yet. (Those of a run are
+            // all written before its triangles read them.)
+            if (singly) outside.assign(nv, 0xFF);
+            else if (outside.size() < nv) outside.resize(nv);
             float* const cx = soa.data();
             float* const cy = cx + nv;
             float* const cw = cy + nv;
@@ -121,47 +158,15 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
                                mvp.m[3], mvp.m[7], mvp.m[11], mvp.m[15], // w row
                                near_w,   far_w,    near_guard, far_guard};
             const scene::Vertex* vbase = g->vertices.data() + first;
+            u8* const flags = outside.data();
             // Vertices [lo, end): their positions in runs, then into clip space (doing a vertex
             // again gives the same result).
             auto transform = [&](size_t lo, size_t end) {
                 if (!runs)
                     for (size_t k = lo; k < end; ++k)
                         own[k] = vbase[k].pos[0], own[nv + k] = vbase[k].pos[1], own[2 * nv + k] = vbase[k].pos[2];
-                clip_transform(xf, px, py, pz, cx, cy, cw, outside.data(), lo, end);
+                clip_transform(xf, px, py, pz, cx, cy, cw, flags, lo, end);
             };
-            auto vertex = [&](u32 k) {
-                if (outside[k] == 0xFF) transform(k, size_t(k) + 1);
-            };
-            // The primitives to walk (those their spheres leave open), each with the run of vertices
-            // its triangles use when that run is about its own size: GT3's packets own their
-            // vertices, so neighbours' runs join and the vertices are transformed a run at a time.
-            auto& walk = clip_walk_;
-            walk.clear();
-            const size_t isz = g->indices.size();
-            for (size_t pi = 0; pi < mesh.primitives.size(); ++pi) {
-                const scene::Primitive& p = mesh.primitives[pi];
-                // A primitive wholly inside (none of its triangles clipped) or wholly past the far
-                // plane (all culled; the primitive's own draw leaves them out too) needs nothing.
-                if (pi < mesh.primitive_spheres.size()) {
-                    const GpuModel::MeshInfo::Sphere& ps = mesh.primitive_spheres[pi];
-                    const Vec3 c = m.world.transform_point(ps.center);
-                    const float r = ps.radius * m.scale;
-                    if (opt.frustum_cull && sphere_outside_frustum(planes, c, r)) continue;
-                    if (band.inside(c, r)) continue;
-                    if (far_w > 0 && eye_depth(view, c) - r > far_w) continue;
-                }
-                ClipWalk w{u32(pi), 0, 0};
-                const size_t base = size_t(mesh.index_offset) + p.first_index;
-                const size_t nidx = (base < isz ? std::min<size_t>(p.index_count, isz - base) : 0) / 3 * 3;
-                if (nidx && nv) {
-                    const u32* ix = g->indices.data() + base;
-                    u32 lo = ix[0], hi = ix[0];
-                    for (size_t i = 1; i < nidx; ++i) lo = std::min(lo, ix[i]), hi = std::max(hi, ix[i]);
-                    hi = u32(std::min<size_t>(hi, nv - 1));
-                    if (lo <= hi && size_t(hi - lo) < nidx + 32) w.lo = lo, w.end = hi + 1;
-                }
-                walk.push_back(w);
-            }
             size_t run_lo = 0, run_end = 0;
             for (const ClipWalk& w : walk) {
                 if (w.end == 0) continue; // (vertex by vertex, as its triangles reach them)
@@ -173,33 +178,36 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
                 run_lo = w.lo, run_end = w.end;
             }
             if (run_end) transform(run_lo, run_end);
+            const u32 clip_sz = u32(nv);
+            ptrdiff_t listed = -1; // the mesh's ranges in clip_prims_, once it has a primitive to list
             for (const ClipWalk& w : walk) {
                 const size_t pi = w.prim;
-                const scene::Primitive& p = mesh.primitives[pi];
                 const u32 tri_first = u32(tris.size());
                 bool had_outside = false;
-                const size_t base = size_t(mesh.index_offset) + p.first_index;
-                const u32 clip_sz = u32(nv);
-                for (u32 t = 0; t + 2 < p.index_count && base + t + 2 < g->indices.size(); t += 3) {
-                    const u32* abc = &g->indices[base + t];
-                    const u32 a0 = abc[0], a1 = abc[1], a2 = abc[2];
-                    if (a0 >= clip_sz || a1 >= clip_sz || a2 >= clip_sz) continue;
-                    if (!w.end) vertex(a0), vertex(a1), vertex(a2); // (else all done above)
-                    const u8 o0 = outside[a0], o1 = outside[a1], o2 = outside[a2];
-                    if (((o0 | o1 | o2) & 0x40) == 0) continue; // (all inside the guard band: drawn whole)
-                    if ((o0 & o1 & o2 & 0x3F) != 0) {           // (all beyond one plane: not seen)
-                        // Wholly past GT3's far plane, which the GPU's own far plane doesn't cut: the
-                        // main draw drops it, so the primitive is listed (and so keeps its discard,
-                        // View3D::encode's prim_no_clip). Nearer than GT3's near plane needs nothing:
-                        // the GPU's (0.1 m) leaves a band of about 3 cm in front of the camera.
-                        if ((o0 & o1 & o2 & 0x10) != 0) had_outside = true;
-                        continue;
+                // A run with no vertex outside the guard band (the primitive's own are among them): none of its
+                // triangles is clipped or left out, nothing to list.
+                if (w.end && !w.checked && !any_outside(flags + w.lo, w.end - w.lo)) continue;
+                const u32* const ix = g->indices.data() + size_t(mesh.index_offset) + mesh.primitives[pi].first_index;
+                // A triangle with a vertex outside the guard band (the rest are drawn whole).
+                auto triangle = [&](const u32* abc, u32 o0, u32 o1, u32 o2) {
+                    // Its vertices' screen planes in common: not seen, and guard_clip (whose first test this is, of
+                    // the same numbers) would return nothing.
+                    const u32 beyond = o0 & o1 & o2 & 0x3F;
+                    if (beyond != 0) {
+                        // All three outside the guard band: listed only when wholly past GT3's far plane, which the
+                        // GPU's own far plane doesn't cut: the main draw drops it, so the primitive is listed (and
+                        // so keeps its discard, View3D::encode's prim_no_clip). Nearer than GT3's near plane needs
+                        // nothing: the GPU's (0.1 m) leaves a band of about 3 cm in front of the camera. With a
+                        // vertex inside the guard band the primitive is listed, as for any triangle given to
+                        // guard_clip.
+                        if ((o0 & o1 & o2 & 0x40) == 0 || (beyond & 0x10) != 0) had_outside = true;
+                        return;
                     }
                     had_outside = true;
                     // Clipped in the order of their positions (clip_order), the same for every pass
                     // that lists this triangle; the stored order is a rotation of it (even) or not.
-                    const float* const pos[3] = {g->vertices[first + abc[0]].pos, g->vertices[first + abc[1]].pos,
-                                                 g->vertices[first + abc[2]].pos};
+                    const scene::Vertex* const vs[3] = {vbase + abc[0], vbase + abc[1], vbase + abc[2]};
+                    const float* const pos[3] = {vs[0]->pos, vs[1]->pos, vs[2]->pos};
                     int order[3];
                     clip_order(pos, order);
                     const u32 s[3] = {abc[order[0]], abc[order[1]], abc[order[2]]};
@@ -209,11 +217,12 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
                                           {cx[s[2]], cy[s[2]], cw[s[2]]}};
                     ClipCorner out[kMaxClipCorners];
                     const int n = guard_clip(v, near_w, far_w, out);
-                    if (n < 3) continue;
+                    if (n < 3) return;
                     const u32 at = u32(corners.size());
+                    ClipVertex cv;
+                    for (int k = 0; k < 3; ++k) cv.v[k] = *vs[order[k]];
                     for (int i = 0; i < n; ++i) {
-                        ClipVertex cv;
-                        for (int k = 0; k < 3; ++k) cv.v[k] = g->vertices[first + s[k]], cv.b[k] = out[i].b[k];
+                        for (int k = 0; k < 3; ++k) cv.b[k] = out[i].b[k];
                         corners.push_back(cv);
                     }
                     // GT3's strip, each piece wound as the stored triangle: the sign of the
@@ -229,9 +238,34 @@ void View3D::find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, c
                         const u32 j = (det > 0) == even ? 1 : 2; // the second corner (else swapped)
                         tris.insert(tris.end(), {at + u32(i), at + u32(i) + j, at + u32(i) + 3 - j});
                     }
+                };
+                const u32* const ix_end = ix + w.count;
+                if (w.end && !w.checked) {
+                    // (every index within the run: nothing to compare, nothing left to transform)
+                    for (const u32* abc = ix; abc != ix_end; abc += 3) {
+                        const u32 o0 = flags[abc[0]], o1 = flags[abc[1]], o2 = flags[abc[2]];
+                        if (((o0 | o1 | o2) & 0x40) != 0) triangle(abc, o0, o1, o2);
+                    }
+                } else {
+                    auto vertex = [&](u32 k) {
+                        if (flags[k] == 0xFF) transform(k, size_t(k) + 1);
+                    };
+                    for (const u32* abc = ix; abc != ix_end; abc += 3) {
+                        const u32 a0 = abc[0], a1 = abc[1], a2 = abc[2];
+                        if (a0 >= clip_sz || a1 >= clip_sz || a2 >= clip_sz) continue;
+                        if (!w.end) vertex(a0), vertex(a1), vertex(a2); // (else all done above)
+                        const u32 o0 = flags[a0], o1 = flags[a1], o2 = flags[a2];
+                        if (((o0 | o1 | o2) & 0x40) != 0) triangle(abc, o0, o1, o2);
+                    }
                 }
-                if (had_outside || tris.size() > tri_first)
-                    clipped_[{&item, &mesh, pi}] = {tri_first, u32(tris.size()) - tri_first};
+                if (had_outside || tris.size() > tri_first) {
+                    if (listed < 0) {
+                        listed = ptrdiff_t(clip_prims_.size());
+                        clip_meshes_.push_back({&item, &mesh, u32(listed)});
+                        clip_prims_.resize(size_t(listed) + mesh.primitives.size(), ClipRange{kNotClipped, 0});
+                    }
+                    clip_prims_[size_t(listed) + pi] = {tri_first, u32(tris.size()) - tri_first};
+                }
             }
         });
     }
