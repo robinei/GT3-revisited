@@ -141,7 +141,10 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     spin_rects_.clear();
     spin_px_ = 0;
     encode(nullptr, nullptr, view, proj, eye, items, opt, Items::Early);
+    const DrawStats early = stats_; // (encode starts its counts afresh: the late items' add to the scene's, as the desktop's)
     encode(nullptr, nullptr, view, proj, eye, items, opt, Items::Late);
+    stats_.meshes_drawn += early.meshes_drawn, stats_.meshes_culled += early.meshes_culled;
+    stats_.draw_calls += early.draw_calls, stats_.triangles += early.triangles;
     g.end_scene();
     return true;
 }
