@@ -139,6 +139,9 @@ private:
     SceGxmVertexProgram* vertex_programs_[5][2] = {}; // by VertexStage, for 16-bit and 32-bit indices
     SceGxmVertexProgram* quad_vertex_ = nullptr;
     SceGxmFragmentProgram* resample_fragment_ = nullptr;
+    // Released textures' structs, with the device frame they were released in: kept until a later frame, so a draw of
+    // this frame that still holds one (an item's texture, copied into the draw in bind_samplers) reads a real descriptor.
+    std::vector<std::pair<SDL_GPUTexture*, uint64_t>> released_;
     void* alloc(size_t bytes, size_t align, Pool*& pool, bool video_first);
     SDL_GPUGraphicsPipeline* make_pipeline(const PipelineKey& key);
 };

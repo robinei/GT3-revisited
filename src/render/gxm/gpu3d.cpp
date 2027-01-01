@@ -256,6 +256,11 @@ bool Gpu3D::resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, con
 }
 
 void Gpu3D::destroy() {
+    for (auto& [t, when] : released_) {
+        delete[] t->faces;
+        delete t;
+    }
+    released_.clear();
     for (auto& [k, p] : pipelines_) delete p; // (the patcher's programs go with the device)
     pipelines_.clear();
     r2d_ = nullptr;
@@ -395,8 +400,22 @@ void Gpu3D::release_texture(SDL_GPUTexture* t) {
     Device& d = device();
     if (t->pool && t->data) d.release_later(*t->pool, t->data);
     if (t->depth_pool && t->depth_data) d.release_later(*t->depth_pool, t->depth_data);
-    delete[] t->faces;
-    delete t; // (the GPU reads the memory, not this struct)
+    // The struct goes a frame later: the memory waits for the GPU (release_later), the descriptor for this frame's draws
+    // on the CPU. (A descriptor freed while still bound gave the GPU a base in the pool with a garbage size and format:
+    // texture reads past the pool's end, and a GPU crash that took the whole system down.)
+    const uint64_t now = d.frame();
+    size_t kept = 0;
+    for (auto& [old, when] : released_) {
+        if (when < now) {
+            delete[] old->faces;
+            delete old;
+        } else {
+            released_[kept++] = {old, when};
+        }
+    }
+    released_.resize(kept);
+    t->pool = t->depth_pool = nullptr, t->data = t->depth_data = nullptr;
+    released_.emplace_back(t, now);
 }
 
 bool Gpu3D::prepare_write(SDL_GPUTexture* t, bool cycle) {
