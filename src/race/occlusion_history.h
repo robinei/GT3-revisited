@@ -38,6 +38,12 @@ public:
     // agree, the light starts over with this frame, so nothing shines on through a passing car. A light at rest never
     // starts over: its mean is the cycle's. At most kAhead lights a frame look at the other grids, so that many cars
     // crossing at once cost no more: the next ones keep their mean and look the frame after.
+    // One ray a frame in place of the 3 x 3 grid (the lamp glows' box_visibility): each frame's ray in another of the
+    // eight outer cells, at this frame's place in it, so the cycle's mean is over eight points spread across the box
+    // (the fraction moves in eighths). For the PS Vita, where the rays through a city's scenery were a third of a
+    // frame's drawing work; on there from the start.
+    void set_sparse(bool on) { sparse_ = on; }
+    bool sparse() const { return sparse_; }
     template <class Grid> float test(const void* key, int car, const Grid& grid) {
         const float open = grid(shift());
         const float mean = add(key, open, car);
@@ -66,6 +72,11 @@ private:
     uint32_t frame_ = 0;
     int ahead_ = 0; // the grids of other frames looked at in this one (test)
     bool started_ = false;
+#if defined(__vita__)
+    bool sparse_ = true;
+#else
+    bool sparse_ = false;
+#endif
     render::Vec3 eye_{};
     render::Vec3 forward_{};
 };

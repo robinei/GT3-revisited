@@ -76,7 +76,15 @@ float box_visibility(float px, float py, float z, const SDL_FRect& rect, const r
             }
         return float(open) / 9.0f;
     };
-    const float f = hist ? hist->test(key, car, grid) : grid({0, 0});
+    // One ray: the cell is the one the shift points into (the cycle's eight shifts: the eight outer cells, each once).
+    const auto one = [&](const std::array<float, 2>& sh) {
+        const auto cell = [](float s) { return s < -1.0f / 6.0f ? -1.0f : s > 1.0f / 6.0f ? 1.0f : 0.0f; };
+        const float sx = px + (cell(sh[0]) + sh[0]) * step, sy = py + (cell(sh[1]) + sh[1]) * step;
+        const float rx = fr.left + (sx - rect.x) / rect.w * (fr.right - fr.left);
+        const float ry = fr.up - (sy - rect.y) / rect.h * (fr.up - fr.down);
+        return blocked(eye, eye + ax * (rx * zt) + ay * (ry * zt) - az * zt) ? 0.0f : 1.0f;
+    };
+    const float f = !hist ? grid({0, 0}) : hist->sparse() ? hist->test(key, car, one) : hist->test(key, car, grid);
     return std::min(1.0f, 2.0f * f);
 }
 
@@ -102,14 +110,28 @@ void add_projected(const Flare::Mesh& m, render::ScreenBatch& b, const render::F
     const size_t nv = m.verts.size(), ni = m.tris.size();
     render::ScreenBatch::Vertex* verts = nv <= 64 ? sv_stack : (sv_heap.resize(nv), sv_heap.data());
     u32* idx = ni <= 128 ? idx_stack : (idx_heap.resize(ni), idx_heap.data());
+    // Flare::gs_color for every vertex, its floors as truncations (the same for factors that are not negative: the
+    // usual case; others take gs_color itself) and byte / 255 from a table.
+    static const std::array<float, 256> unit = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) t[size_t(i)] = float(i) / 255.0f;
+        return t;
+    }();
+    const bool plain = col[0] >= 0 && col[1] >= 0 && col[2] >= 0 && vis == vis;
+    const float q = plain ? std::floor(std::clamp(vis, 0.0f, 1.0f) * 255.0f) / 255.0f : 0.0f;
+    const float factor[4] = {col[0], col[1], col[2], q};
     for (size_t k = 0; k < nv; ++k) {
         const Flare::Vertex& v = m.verts[k];
         const std::array<float, 3> p = pos(v);
-        const std::array<u8, 4> c = Flare::gs_color(v, col, vis);
         render::ScreenBatch::Vertex& sv = verts[k];
         sv.x = fr.screen_x(p[0], p[2], rect.x, rect.w), sv.y = fr.screen_y(p[1], p[2], rect.y, rect.h);
         sv.u = 0, sv.v = 0;
-        for (int i = 0; i < 4; ++i) sv.rgba[i] = float(c[size_t(i)]) / 255.0f;
+        if (plain) {
+            for (int i = 0; i < 4; ++i) sv.rgba[i] = unit[u8(int(std::min(255.0f, float(v.rgba[size_t(i)]) * factor[i])))];
+        } else {
+            const std::array<u8, 4> c = Flare::gs_color(v, col, vis);
+            for (int i = 0; i < 4; ++i) sv.rgba[i] = unit[c[size_t(i)]];
+        }
         sv.depth = depth;
     }
     for (size_t k = 0; k < ni; ++k) idx[k] = u32(m.tris[k]);
