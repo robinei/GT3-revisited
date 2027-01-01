@@ -4,7 +4,8 @@
 The PlayStation Vita's shaders (render/gxm) are Cg, compiled offline to GXP with psp2cgc, the compiler of Sony's SDK,
 which runs under wine on Linux and macOS. A name ending in _v.cg is a vertex program, _f.cg a fragment program. Each
 source makes one program of its own name, except the model's (model_v.cg, model_f.cg: src/render/shaders/model.vert and
-model.frag in Cg), which make the variants in MODELS, named as the desktop's (src/render/shaders/compile_shaders.py).
+model.frag in Cg; model_intent_f.cg, the Vita's own), which make the variants in MODELS, named as the desktop's
+(src/render/shaders/compile_shaders.py) where the desktop has them.
 The outputs are committed, so builds need no shader tools: only run this after editing a shader.
 
     PSP2CGC=/path/to/psp2cgc.exe python3 src/render/gxm/shaders/compile_shaders.py            # all
@@ -33,7 +34,19 @@ MODELS = [("model_vert", "model_v.cg", []), ("model_vert_fast", "model_v.cg", ["
           ("model_frag_fast_uvr_opaque", "model_f.cg", ["FAST", "FAST_UVR", "NO_DISCARD"]),
           ("model_frag_env", "model_f.cg", ["ENV_REFL"]), ("model_frag_env_cube", "model_f.cg", ["ENV_REFL", "ENV_CUBE"]),
           ("model_frag_filter", "model_f.cg", ["PLAIN", "GS_FILTER"]),
-          ("model_frag_fx", "model_f.cg", ["FX"])]
+          ("model_frag_fx", "model_f.cg", ["FX"]),
+          # The intent programs (model_intent_f.cg has their account; render/gxm/gpu3d.cpp picks them).
+          ("model_vert_i", "model_v.cg", ["INTENT"]), ("model_vert_i_unlit", "model_v.cg", ["INTENT", "LIT_NONE"]),
+          ("model_vert_i_lights", "model_v.cg", ["INTENT", "LIT_LIGHTS"]),
+          ("model_vert_i_lights_flat", "model_v.cg", ["INTENT", "LIT_LIGHTS", "NO_SPECULAR"]),
+          ("model_vert_i_env", "model_v.cg", ["INTENT", "ENV_REFL"]),
+          ("model_frag_i_opaque", "model_intent_f.cg", ["NO_DISCARD"]), ("model_frag_i_opaque_uvr", "model_intent_f.cg", ["NO_DISCARD", "UVR"]),
+          ("model_frag_i_test", "model_intent_f.cg", []), ("model_frag_i_test_uvr", "model_intent_f.cg", ["UVR"]),
+          ("model_frag_i_fade", "model_intent_f.cg", ["FADE"]), ("model_frag_i_fade_uvr", "model_intent_f.cg", ["FADE", "UVR"]),
+          ("model_frag_i_filter", "model_intent_f.cg", ["FILTER", "NO_DISCARD"]), ("model_frag_i_env_cube", "model_intent_f.cg", ["ENV"]),
+          ("model_frag_i_env_sphere", "model_intent_f.cg", ["ENV", "SPHERE"])]
+# The model's sources that do not reproduce the GS's arithmetic: built with -fastprecision, as the small shaders.
+INTENT = {"model_intent_f.cg"}
 
 
 def compiler_command(exe):
@@ -60,7 +73,7 @@ def compile_one(exe, source, name=None, defines=()):
     # The model's programs reproduce the GS's 8-bit arithmetic (truncations a low-precision step could tip), so they are
     # built without -fastprecision; their vertex programs position invariant (-invpos), so the depth pre-pass
     # (model_vert_depth) and the colour passes cover the same pixels.
-    model = source.name in {m[1] for m in MODELS}
+    model = source.name in {m[1] for m in MODELS} - INTENT
     flags = (["-invpos"] if profile == "sce_vp_psp2" else []) if model else ["-fastprecision"]
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp) / f"{name}.gxp"

@@ -394,6 +394,7 @@ void Device::log_timing(uint64_t now) {
              t.scenes_max, t.ring_peak / 1024, options_.frame_ring / 1024,
              t.ring_full ? (", " + std::to_string(t.ring_full) + " allocations refused").c_str() : "", double(t.draws_2d) / n,
              double(t.vertices_2d) / n, double(t.textures_made) / n, double(t.texture_bytes) / 1024.0 / n);
+    if (timing_hook_) timing_hook_(t.frames);
     timing_ = {};
     timing_.start_us = now;
 }

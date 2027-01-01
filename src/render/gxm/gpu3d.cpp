@@ -17,6 +17,15 @@
 #include "render/gxm/shaders/generated/model_frag_filter_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_fx_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_env_cube_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_env_sphere_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_fade_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_fade_uvr_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_filter_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_opaque_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_opaque_uvr_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_test_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_test_uvr_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
@@ -25,6 +34,11 @@
 #include "render/gxm/shaders/generated/model_vert_fast_lights_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_fast_unlit_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_i_env_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_i_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_i_lights_flat_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_i_lights_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_i_unlit_gxp.h"
 #include "render/gxm/shaders/generated/no_color_f_gxp.h"
 #include "render/gxm/shaders/generated/quad_v_gxp.h"
 #include "render/gxm/shaders/generated/resample_f_gxp.h"
@@ -33,7 +47,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace gt3r::render::gxm {
 
@@ -169,13 +186,41 @@ bool Gpu3D::create(Renderer2D* r2d) {
         {FragmentStage::AlphaZero, shaders::alpha_zero_f_gxp},
     };
     for (const auto& [stage, gxp] : fragments) fragment_ids_[int(stage)] = d.register_program(gxp);
+    // The intent programs (intent()): all of them, or none.
+    auto env_is = [](const char* name, char value) {
+        const char* e = std::getenv(name);
+        return e && *e == value;
+    };
+    intent_ = !env_is("GT3R_GXM_EXACT", '1');
+    trilinear_ = !env_is("GT3R_GXM_TRILINEAR", '0');
+    if (intent_) {
+        vertex_ids_[kIntentVertex] = d.register_program(shaders::model_vert_i_gxp);
+        vertex_ids_[kIntentUnlit] = d.register_program(shaders::model_vert_i_unlit_gxp);
+        vertex_ids_[kIntentLights] = d.register_program(shaders::model_vert_i_lights_gxp);
+        vertex_ids_[kIntentLightsFlat] = d.register_program(shaders::model_vert_i_lights_flat_gxp);
+        vertex_ids_[kIntentEnv] = d.register_program(shaders::model_vert_i_env_gxp);
+        intent_fragment_ids_[kIntentOpaque] = d.register_program(shaders::model_frag_i_opaque_gxp);
+        intent_fragment_ids_[kIntentOpaqueUvr] = d.register_program(shaders::model_frag_i_opaque_uvr_gxp);
+        intent_fragment_ids_[kIntentTest] = d.register_program(shaders::model_frag_i_test_gxp);
+        intent_fragment_ids_[kIntentTestUvr] = d.register_program(shaders::model_frag_i_test_uvr_gxp);
+        intent_fragment_ids_[kIntentFade] = d.register_program(shaders::model_frag_i_fade_gxp);
+        intent_fragment_ids_[kIntentFadeUvr] = d.register_program(shaders::model_frag_i_fade_uvr_gxp);
+        intent_fragment_ids_[kIntentFilter] = d.register_program(shaders::model_frag_i_filter_gxp);
+        intent_fragment_ids_[kIntentEnvCube] = d.register_program(shaders::model_frag_i_env_cube_gxp);
+        intent_fragment_ids_[kIntentEnvSphere] = d.register_program(shaders::model_frag_i_env_sphere_gxp);
+        for (int s = kIntentVertex; s < kVertexPrograms; ++s) intent_ = intent_ && vertex_ids_[s];
+        for (int s = kIntentOpaque; s < kFragmentPrograms; ++s) intent_ = intent_ && intent_fragment_ids_[s];
+        if (!intent_) LOG_WARN("gxm 3D: the intent shaders did not register: the exact ones draw");
+    }
+    LOG_INFO("gxm 3D: %s shaders%s", intent_ ? "intent" : "exact (GS arithmetic)", trilinear_ ? "" : ", nearest mip level");
+    d.set_timing_hook([](uint64_t frames) { gpu3d().log_counts(frames); });
     if (!vertex_ids_[int(VertexStage::Model)] || !fragment_ids_[int(FragmentStage::Model)]) {
         LOG_WARN("gxm 3D: the model shaders did not register");
         r2d_ = nullptr;
         return false;
     }
     // The vertex programs, a pair a stage: for 16-bit and 32-bit indices (a GXM stream names its index width).
-    for (int s = 0; s < 7; ++s) {
+    for (int s = 0; s < kVertexPrograms; ++s) {
         const SceGxmShaderPatcherId id = vertex_ids_[s];
         if (!id) continue;
         const SceGxmProgram* program = sceGxmShaderPatcherGetProgramFromId(id);
@@ -211,6 +256,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
                                             uint16_t(w ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT)};
             vertex_programs_[s][w] = d.vertex_program(id, attrs, n, &stream, 1);
             if (!vertex_programs_[s][w]) LOG_WARN("gxm 3D: vertex stage %d's program (%u attributes) was not made", s, n);
+            if (!vertex_programs_[s][w] && s >= kIntentVertex) intent_ = false;
         }
     }
     // The blur's pair.
@@ -238,6 +284,7 @@ bool Gpu3D::resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, con
     void* uniforms = d.frame_alloc(sizeof u, 16);
     if (!uniforms) return false;
     std::memcpy(uniforms, u, sizeof u);
+    scene_kind_ = kOtherTarget;
     begin_scene(dst, w, h);
     SceGxmContext* ctx = d.context();
     sceGxmSetVertexProgram(ctx, quad_vertex_);
@@ -273,9 +320,11 @@ void Gpu3D::destroy() {
 }
 
 SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
-    // (Bit 63: the reflection pass's cube-only program, set_env_cube. PipelineKey::pack's own bits end at 42.)
-    const bool cube = key.env_refl && env_cube_ && env_cube_id_;
-    const u64 packed = key.pack() | (cube ? 1ull << 63 : 0ull);
+    // (Bit 63: the reflection pass's cube-only program, set_env_cube; bit 62: the intent one for a sphere map,
+    // set_env_sphere. PipelineKey::pack's own bits end at 42.)
+    const bool sphere = key.env_refl && env_sphere_ && intent_;
+    const bool cube = key.env_refl && !sphere && env_cube_ && env_cube_id_;
+    const u64 packed = key.pack() | (cube ? 1ull << 63 : 0ull) | (sphere ? 1ull << 62 : 0ull);
     auto it = pipelines_.find(packed);
     if (it != pipelines_.end()) return it->second;
     SDL_GPUGraphicsPipeline* p = make_pipeline(key);
@@ -285,8 +334,38 @@ SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
 
 SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     const PipelineState st = pipeline_state(key, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, true);
-    const bool cube = st.fragment == FragmentStage::EnvRefl && env_cube_ && env_cube_id_;
-    const SceGxmShaderPatcherId vid = vertex_ids_[int(st.vertex)], fid = cube ? env_cube_id_ : fragment_ids_[int(st.fragment)];
+    const bool sphere = st.fragment == FragmentStage::EnvRefl && env_sphere_ && intent_;
+    const bool cube = st.fragment == FragmentStage::EnvRefl && !sphere && env_cube_ && env_cube_id_;
+    // The intent programs (intent()) for the stages that have them: the fragment program, the one for a draw with a texture
+    // region (the Plain and Opaque stages: the pass encoder picks), the vertex program whose varyings they read, and
+    // whether the draws take the lean vertex programs by their lighting. The other stages (the full model_frag, the wheel
+    // blurs' FX, the depth and alpha programs, a reflection read from the gradient or a sphere map, the guard band's
+    // pieces) keep the exact pair.
+    int ivs = -1, ifs = -1, ifs_region = -1;
+    bool lean = st.vertex == VertexStage::Fast;
+    if (intent_ && (st.vertex == VertexStage::Fast || st.vertex == VertexStage::Model)) {
+        ivs = kIntentVertex, lean = true;
+        switch (st.fragment) {
+        case FragmentStage::FastOpaque: ifs = kIntentOpaque; break;
+        case FragmentStage::FastPlain: ifs = kIntentTest; break;
+        case FragmentStage::FastUvrOpaque: ifs = kIntentOpaqueUvr; break;
+        case FragmentStage::FastUvr: ifs = kIntentTestUvr; break;
+        case FragmentStage::Opaque: ifs = kIntentOpaque, ifs_region = kIntentOpaqueUvr; break;
+        case FragmentStage::Plain: ifs = kIntentFade, ifs_region = kIntentFadeUvr; break;
+        // (The wet road's picture is unlit whatever the lighting block says: model_f.cg's GS_FILTER.)
+        case FragmentStage::Filter: ifs = kIntentFilter, ivs = kIntentUnlit, lean = false; break;
+        case FragmentStage::EnvRefl:
+            if (sphere) ifs = kIntentEnvSphere, ivs = kIntentEnv;
+            else if (cube) ifs = kIntentEnvCube, ivs = kIntentEnv;
+            lean = false;
+            break;
+        default: break;
+        }
+        if (ifs < 0) ivs = -1, lean = st.vertex == VertexStage::Fast;
+    }
+    const int vslot = ivs >= 0 ? ivs : int(st.vertex);
+    const SceGxmShaderPatcherId vid = vertex_ids_[vslot];
+    const SceGxmShaderPatcherId fid = ifs >= 0 ? intent_fragment_ids_[ifs] : cube ? env_cube_id_ : fragment_ids_[int(st.fragment)];
     if (!vid || !fid) {
         LOG_INFO("gxm 3D: no shaders for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
                  static_cast<unsigned long long>(key.pack()));
@@ -310,13 +389,23 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     }
     auto* p = new SDL_GPUGraphicsPipeline;
     p->fragment = device().fragment_program(fid, vid, &blend);
-    p->vertex16 = vertex_programs_[int(st.vertex)][0];
-    p->vertex32 = vertex_programs_[int(st.vertex)][1];
-    // (The lean programs write the Fast stage's outputs, every one: the fragment program linked to it reads them alike.)
-    if (st.vertex == VertexStage::Fast)
-        for (int k = 0; k < 2; ++k)
-            for (int w = 0; w < 2; ++w) p->lean[k][w] = vertex_programs_[kLeanUnlit + k][w];
-    if (!p->fragment || !p->vertex16 || !p->vertex32) {
+    if (ifs_region >= 0) p->fragment_region = device().fragment_program(intent_fragment_ids_[ifs_region], vid, &blend);
+    p->vertex16 = vertex_programs_[vslot][0];
+    p->vertex32 = vertex_programs_[vslot][1];
+    p->vertex_slot = u8(vslot);
+    p->fragment_slot = u8(ifs >= 0 ? ifs : cube ? int(kFragEnvCube) : int(st.fragment));
+    p->region_slot = u8(ifs_region >= 0 ? ifs_region : p->fragment_slot);
+    // (The lean programs write their stage's outputs, every one: the fragment program linked to it reads them alike. The
+    // exact ones have no program of their own for a material without a specular term.)
+    if (lean) {
+        const int slots[3] = {ivs >= 0 ? kIntentUnlit : kLeanUnlit, ivs >= 0 ? kIntentLights : kLeanLights,
+                              ivs >= 0 ? kIntentLightsFlat : kLeanLights};
+        for (int k = 0; k < 3; ++k) {
+            p->lean_slot[k] = u8(slots[k]);
+            for (int w = 0; w < 2; ++w) p->lean[k][w] = vertex_programs_[slots[k]][w];
+        }
+    }
+    if (!p->fragment || !p->vertex16 || !p->vertex32 || (ifs_region >= 0 && !p->fragment_region)) {
         LOG_WARN("gxm 3D: no pipeline for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
                  static_cast<unsigned long long>(key.pack()));
         delete p;
@@ -623,6 +712,7 @@ void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h, int face) {
     sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f); // (clip z in [0, 1], as SDL_GPU's)
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
     target->last_frame = d.frame();
+    ++counts_[scene_kind_].scenes;
 }
 
 void Gpu3D::end_scene() { device().end_scene(); }
@@ -635,7 +725,45 @@ bool Gpu3D::begin_display_scene(int w, int h) {
     const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
     sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
+    ++counts_[scene_kind_].scenes;
     return true;
+}
+
+// The period's counts, a line a kind of scene: "GPU 3D: main view, 1.0 scenes a frame (intent); fragment: i_opaque 412
+// draws 38.1k triangles, ...; vertex: ...", a frame's means, the programs in the order of their triangles.
+void Gpu3D::log_counts(uint64_t frames) {
+    static const char* const kVertexNames[kVertexPrograms] = {"model", "clipped", "copy", "depth", "fast", "fast_unlit", "fast_lights",
+                                                              "i", "i_unlit", "i_lights", "i_lights_flat", "i_env"};
+    static const char* const kFragmentNames[kFragmentPrograms] = {
+        "model", "plain", "opaque", "fast", "fast_opaque", "fast_uvr", "fast_uvr_opaque", "post", "env", "copy", "resample", "half", "fx",
+        "filter", "no_color", "alpha_fill", "alpha_zero", "env_cube", "i_opaque", "i_opaque_uvr", "i_test", "i_test_uvr", "i_fade",
+        "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere"};
+    static const char* const kKinds[kSceneKinds] = {"main view", "env cube", "other targets"};
+    const double n = double(frames ? frames : 1);
+    auto list = [&](const u32* draws, const u32* triangles, const char* const* names, int count) {
+        std::string out;
+        bool done[kFragmentPrograms] = {};
+        for (;;) {
+            int best = -1;
+            for (int i = 0; i < count; ++i)
+                if (!done[i] && draws[i] && (best < 0 || triangles[i] > triangles[best])) best = i;
+            if (best < 0) break;
+            done[best] = true;
+            char text[96];
+            std::snprintf(text, sizeof text, "%s%s %.0f draws %.1fk triangles", out.empty() ? "" : ", ", names[best], double(draws[best]) / n,
+                          double(triangles[best]) / n / 1000.0);
+            out += text;
+        }
+        return out;
+    };
+    for (int k = 0; k < kSceneKinds; ++k) {
+        const Counts& c = counts_[k];
+        if (!c.scenes) continue;
+        LOG_INFO("GPU 3D: %s, %.1f scenes a frame (%s%s); fragment: %s; vertex: %s", kKinds[k], double(c.scenes) / n,
+                 intent_ ? "intent" : "exact", trilinear_ ? "" : ", nearest mip", list(c.fragment_draws, c.fragment_triangles, kFragmentNames, kFragmentPrograms).c_str(),
+                 list(c.vertex_draws, c.vertex_triangles, kVertexNames, kVertexPrograms).c_str());
+    }
+    for (Counts& c : counts_) c = {};
 }
 
 void Gpu3D::end_display_scene() { r2d_->end_3d(); }

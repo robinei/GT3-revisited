@@ -7,6 +7,11 @@
 // programs' code, which psp2cgc otherwise runs for every vertex (353 instructions a vertex, 79 and 224 in these). The
 // pass encoder picks them by the lighting block it is given (render/gxm/pass_encoder_gxm.h).
 //
+// The INTENT programs (model_vert_i: INTENT, model_vert_i_unlit: INTENT LIT_NONE, model_vert_i_lights: INTENT LIT_LIGHTS,
+// model_vert_i_env: INTENT ENV_REFL) draw what GT3's settings mean without the GS's arithmetic, for model_intent_f.cg
+// (which has the whole account): the colour times its lighting and the fog's share go out as they are, to be interpolated
+// with perspective, and nothing is rounded. Their varyings are their own (see the INTENT main functions).
+//
 // Uniform buffers: VertexUniforms in BUFFER[0], VertexLighting in BUFFER[1] (render/view3d_internal.h, byte for byte;
 // each matrix as its four columns, column-major as the C++ stores it). The position goes out as model.vert's
 // gl_Position, unchanged.
@@ -66,6 +71,153 @@ uniform VertexLighting l : BUFFER[1];
 
 float3 world_of(float3 p) { return (vu.model[0] * p.x + vu.model[1] * p.y + vu.model[2] * p.z + vu.model[3]).xyz; }
 float3 normal_of(float3 n) { return vu.normal_mat[0].xyz * n.x + vu.normal_mat[1].xyz * n.y + vu.normal_mat[2].xyz * n.z; }
+
+#ifdef INTENT
+// What the INTENT programs share. The vertex colour: a_color, its RGB GS bytes (0x80 = 1.0) where vertex_color.x says so.
+float4 intent_color(float4 a_col) { return float4(a_col.rgb * (l.vertex_color.x > 0.5 ? 255.0 / 128.0 : 1.0), a_col.a); }
+
+// x: the share of its own colour a fogged pixel keeps, 255 / 256 (b + (1 - b) min(1, A / W)) with GT3's fog (b the
+// minimum visibility, A the distance, W the depth from the eye: the clip w), else 255 / 256 (fog_at's and gs_fog's, not
+// floored). y: below 0 beyond GT3's far plane, where the fragment program drops the pixel. (The guard band's pieces are
+// not drawn with these programs: View3D leaves the clipping to the GPU, render/gxm/view3d_gxm.cpp.)
+float2 intent_fog(float w) {
+    float on = vu.fog.z > 0.5 ? 1.0 : 0.0;
+    float b = clamp(1.0 - vu.fog.y, 0.0, 1.0);
+    float k0 = (255.0 / 256.0) * (on * b + (1.0 - on));
+    float k1 = (255.0 / 256.0) * on * (1.0 - b);
+    float keep = k0 + k1 * min(vu.fog.x / max(w, 1e-4), 1.0);
+    float far_on = vu.far_clip.x > 0.0 ? 1.0 : 0.0;
+    return float2(keep, (far_on > 0.5 ? vu.far_clip.x : 1.0) - w * far_on);
+}
+
+// A direction's unit vector, none (0) for no direction (a light that is off).
+float3 unit_or_zero(float3 v) { return v * rsqrt(max(dot(v, v), 1e-12)); }
+#endif
+
+#if defined(INTENT) && defined(LIT_NONE)
+// A draw without a lighting program (prelit scenery, unlit passes): the transform, the colour, the fog.
+void main(float3 a_pos, float2 a_uv, float4 a_color, out float4 o_position : POSITION, out float2 v_uv : TEXCOORD0,
+          out float4 v_color : TEXCOORD1, out float2 v_fog : TEXCOORD2) {
+    float4 clip_pos = clip_of(a_pos);
+    o_position = clip_pos;
+    v_uv = a_uv;
+    v_color = intent_color(a_color);
+    v_fog = intent_fog(clip_pos.w);
+}
+#elif defined(INTENT) && defined(LIT_LIGHTS)
+// GT3's lights (VertexLighting::eye_dir.w 1): vertex()'s sum, from what the pass encoder makes of the lighting block once
+// a draw (render/gxm/pass_encoder_gxm.h, IntentLights: this program's buffer 3). A row a component, the four lights
+// across: n . L of the four is three multiply-adds, a channel's sum one dot product. A light that is off has no
+// direction and no colour. NO_SPECULAR (model_vert_i_lights_flat): a material without a specular term.
+struct IntentLights {
+    float4 base;               // rgb: (emission + ambient light x ambient) x the scale; w: the factor after the clamp
+    float4 lx, ly, lz;         // the unit directions towards the lights
+    float4 dr, dg, db;         // diffuse light x diffuse x the scale
+    float4 hx, hy, hz;         // the unit half vectors (infinite viewer)
+    float4 sr, sg, sb;         // specular light x specular x the scale
+    float4 pick;               // xyz: 1 at the exponent (4, 8, 16); w: the vertex colour's factor (1, or 255 / 128)
+};
+uniform IntentLights il : BUFFER[3];
+
+void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color, out float4 o_position : POSITION,
+          out float2 v_uv : TEXCOORD0, out float4 v_color : TEXCOORD1, out float2 v_fog : TEXCOORD2) {
+    float4 clip_pos = clip_of(a_pos);
+    o_position = clip_pos;
+    v_uv = a_uv;
+    float3 n = normalize(normal_of(a_normal));
+    float4 d = max(il.lx * n.x + il.ly * n.y + il.lz * n.z, 0.0);
+    float3 light = il.base.rgb + float3(dot(il.dr, d), dot(il.dg, d), dot(il.db, d));
+#ifndef NO_SPECULAR
+    // (n . H)^e, e 4, 8 or 16 (View3D: GT3's VU kernels): by squaring.
+    float4 p4 = max(il.hx * n.x + il.hy * n.y + il.hz * n.z, 0.0);
+    p4 = p4 * p4;
+    p4 = p4 * p4;
+    float4 p8 = p4 * p4;
+    float4 s = p4 * il.pick.x + p8 * il.pick.y + (p8 * p8) * il.pick.z;
+    light += float3(dot(il.sr, s), dot(il.sg, s), dot(il.sb, s));
+#endif
+    light = clamp(light, 0.0, 255.0 / 128.0) * il.base.w;
+    v_color = float4(a_color.rgb * (light * il.pick.w), a_color.a);
+    v_fog = intent_fog(clip_pos.w);
+}
+#elif defined(INTENT) && defined(ENV_REFL)
+// The car reflection pass (model_intent_f.cg's model_frag_i_env_cube and _env_sphere), its direction and weight per vertex as GT3's VU
+// computes them: model_f.cg's ENV_REFL lines, here. They read the fragment program's uniforms, which the pass encoder
+// gives this program as its buffer 2 (render/gxm/pass_encoder_gxm.h): FragmentUniforms (render/view3d_internal.h), up to
+// what is read.
+struct FragmentUniforms {
+    float4 light_dir;
+    float4 camera_pos;  // xyz: eye position (world)
+    float4 params;      // z: the reflection's strength
+    float4 flat_color;
+    float4 fog_color;
+    float4 fog_params;
+    float4 tint;
+    float4 view_row0;   // view matrix rows 0 and 1 (world -> view x / y)
+    float4 view_row1;
+    float4 grade;
+    float4 light_ambient;
+    float4 light_diffuse;
+    float4 env_sky;     // w = Fresnel C1
+    float4 env_horizon;
+    float4 env_ground;  // w = 2: GT3's lookup, 3: a sphere map
+    float4 light_specular;
+    float4 mat_ambient;
+    float4 mat_diffuse;
+    float4 mat_specular;
+    float4 mat_emission;
+    float4 light2_dir;
+    float4 light2_diffuse;
+    float4 light2_specular;
+    float4 light3_dir;
+    float4 light3_diffuse;
+    float4 light3_specular;
+    float4 light4_dir;
+    float4 light4_diffuse;
+    float4 light4_specular;
+    float4 grade2;
+    float4 env_c0;      // GT3 reflection weight rows; env_c0.w = 1: valid
+    float4 env_c1;
+};
+uniform FragmentUniforms fu : BUFFER[2];
+
+// model_f.cg's gt3_sphere_dir.
+float3 gt3_sphere_dir(float3 r) {
+    float3 x = fu.view_row0.xyz, y = fu.view_row1.xyz, z = cross(x, y);
+    float3 e = float3(dot(x, r), dot(y, r), dot(z, r));
+    float s2 = 0.405 * (1.0 - clamp(e.z, -1.0, 1.0));
+    float sin_th2 = 2.0 * sqrt(max(s2 * (1.0 - s2), 0.0));
+    float r_xy = length(e.xy);
+    float2 d_xy = r_xy > 1e-6 ? e.xy * (sin_th2 / r_xy) : float2(sin_th2, 0.0);
+    float3 d = float3(d_xy, 1.0 - 2.0 * s2);
+    d = float3(d.x, 0.966 * d.y + 0.259 * d.z, -0.259 * d.y + 0.966 * d.z);
+    return x * d.x + y * d.y + z * d.z;
+}
+
+void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color, out float4 o_position : POSITION,
+          out float2 v_uv : TEXCOORD0, out float4 v_color : TEXCOORD1, out float2 v_fog : TEXCOORD2,
+          out float3 v_refl : TEXCOORD3) {
+    float4 clip_pos = clip_of(a_pos);
+    o_position = clip_pos;
+    v_uv = a_uv;
+    float3 n = normalize(normal_of(a_normal));
+    float3 view = normalize(world_of(a_pos) - fu.camera_pos.xyz);
+    float vn = dot(view, n);
+    // The weight C0 + C1 min(V.N, 0), N turned towards the eye on a back face (model_f.cg flips it by the face): - |V.N|.
+    float valid = fu.env_c0.w > 0.5 ? 1.0 : 0.0;
+    float3 w0 = valid * fu.env_c0.rgb + (1.0 - valid), w1 = valid * fu.env_c1.rgb + (1.0 - valid) * fu.env_sky.w;
+    float3 w = w0 - w1 * abs(vn);
+    float3 r = view - 2.0 * vn * n; // (the same for N and -N)
+    // The cube's direction (env_ground.w 2: through GT3's lookup), or for a sphere map (3) the direction in eye space,
+    // which the fragment program projects.
+    float3 x = fu.view_row0.xyz, y = fu.view_row1.xyz;
+    float3 eye = float3(dot(x, r), dot(y, r), dot(cross(x, y), r));
+    v_refl = fu.env_ground.w > 2.5 ? eye : fu.env_ground.w > 1.5 ? gt3_sphere_dir(r) : r;
+    float4 color = intent_color(a_color);
+    v_color = float4(min(color.rgb * w, float3(255.0 / 128.0, 255.0 / 128.0, 255.0 / 128.0)) * fu.params.z, color.a);
+    v_fog = intent_fog(clip_pos.w);
+}
+#else
 
 // GLSL's mod (x - y floor(x / y)); Cg's fmod truncates.
 float3 glsl_mod(float3 x, float y) { return x - y * floor(x / y); }
@@ -178,6 +330,21 @@ void main(float3 a_pos0, float3 a_normal0, float2 a_uv0, float4 a_color0, float3
     v_lit_w = lit * clip_pos.w;
     v_fog_w = float3(fog_at(v_world) * clip_pos.w, drop, clip_pos.w);
 }
+#elif defined(INTENT)
+// Any lighting program (the pass encoder draws eye_dir.w 0 and 1 with the two above): vertex(), its colour times its
+// lighting. The road sheen's pass (eye_dir.w 2) shows the lit colour alone (model_f.cg).
+void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color, out float4 o_position : POSITION,
+          out float2 v_uv : TEXCOORD0, out float4 v_color : TEXCOORD1, out float2 v_fog : TEXCOORD2) {
+    float4 clip_pos, color;
+    float3 world, normal, lit_sum;
+    float2 uv;
+    vertex(a_pos, a_normal, a_uv, a_color, clip_pos, world, normal, uv, color, lit_sum);
+    o_position = clip_pos;
+    v_uv = uv;
+    float sheen = l.eye_dir.w > 1.5 && l.eye_dir.w < 2.5 ? 1.0 : 0.0;
+    v_color = float4((color.rgb * (1.0 - sheen) + sheen) * lit_sum, color.a);
+    v_fog = intent_fog(clip_pos.w);
+}
 #else
 void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color,
           out float4 o_position : POSITION,
@@ -208,3 +375,4 @@ void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color,
 }
 #endif
 #endif
+#endif // the INTENT programs of their own

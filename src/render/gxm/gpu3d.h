@@ -55,8 +55,16 @@ struct SDL_GPUGraphicsPipeline {
     SceGxmVertexProgram* vertex32 = nullptr;
     // The Fast stage's programs for one lighting program (model_v.cg's LIT_NONE, LIT_LIGHTS: VertexLighting::eye_dir.w 0
     // and 1), for 16-bit and 32-bit indices; null in the other stages (render/gxm/pass_encoder_gxm.h picks).
-    SceGxmVertexProgram* lean[2][2] = {};
+    // With the intent programs (gxm::Gpu3D::intent): model_vert_i_unlit, _lights and _lights_flat (a material with no
+    // specular term), for the draws of the pipelines whose fragment program reads their varyings.
+    SceGxmVertexProgram* lean[3][2] = {};
     SceGxmFragmentProgram* fragment = nullptr;
+    // The intent Plain and Opaque stages' program for a draw with a texture region (FragmentUniforms::uv_region), which
+    // the pass encoder picks by the draw's uniforms; null in the other pipelines.
+    SceGxmFragmentProgram* fragment_region = nullptr;
+    // The programs' numbers in Gpu3D's counts (Gpu3D::kVertexNames, kFragmentNames): the stage's vertex program and the
+    // lean three, `fragment` and `fragment_region`.
+    gt3r::u8 vertex_slot = 0, lean_slot[3] = {}, fragment_slot = 0, region_slot = 0;
     SceGxmPrimitiveType primitive = SCE_GXM_PRIMITIVE_TRIANGLES;
     SceGxmCullMode cull = SCE_GXM_CULL_NONE;
     SceGxmDepthFunc depth_func = SCE_GXM_DEPTH_FUNC_ALWAYS;
@@ -126,6 +134,26 @@ public:
     // gradient or a sphere map: their pipelines (PipelineKey::env_refl) then take model_frag_env_cube, which has the cube's
     // code alone. View3D sets it before a scene's draws.
     void set_env_cube(bool on) { env_cube_ = on; }
+    // Whether they read the sphere map (env_ground.w 3: DrawOptions::env_sphere): the intent programs have one for it.
+    void set_env_sphere(bool on) { env_sphere_ = on; }
+
+    // The programs that draw what the GS's settings mean (shaders/model_intent_f.cg, model_v.cg's INTENT mains) in place of
+    // those that reproduce its arithmetic: on unless GT3R_GXM_EXACT=1 (through args.txt's --env), for the stages that have
+    // them (make_pipeline). With them View3D leaves the guard band's clipping to the GPU (render/gxm/view3d_gxm.cpp).
+    bool intent() const { return intent_; }
+    // Mip levels blended (trilinear) unless GT3R_GXM_TRILINEAR=0: the nearest level then, to measure what the blend costs.
+    bool trilinear() const { return trilinear_; }
+
+    // The draws and triangles of each program, by the kind of scene, summed over the period of the device's "GPU:" line
+    // and logged after it ("GPU 3D:" lines, a frame's means). set_scene_kind: what the scenes begun from now on are.
+    enum SceneKind { kMainView, kEnvCube, kOtherTarget, kSceneKinds };
+    void set_scene_kind(SceneKind k) { scene_kind_ = k; }
+    void count_draw(unsigned vertex_slot, unsigned fragment_slot, u32 triangles) {
+        Counts& c = counts_[scene_kind_];
+        ++c.vertex_draws[vertex_slot], c.vertex_triangles[vertex_slot] += triangles;
+        ++c.fragment_draws[fragment_slot], c.fragment_triangles[fragment_slot] += triangles;
+    }
+    void log_counts(uint64_t frames);
 
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
     // `face` >= 0: that face of a cube target.
@@ -145,12 +173,27 @@ public:
 private:
     Renderer2D* r2d_ = nullptr;
     static constexpr int kLeanUnlit = 5, kLeanLights = 6; // after VertexStage's five: model_vert_fast_unlit, _lights
-    SceGxmShaderPatcherId vertex_ids_[7] = {};    // by VertexStage, then the lean two
+    // The intent programs, after those: model_vert_i, _i_unlit, _i_lights, _i_lights_flat, _i_env.
+    static constexpr int kIntentVertex = 7, kIntentUnlit = 8, kIntentLights = 9, kIntentLightsFlat = 10, kIntentEnv = 11;
+    static constexpr int kVertexPrograms = 12;
+    // The fragment programs' numbers in the counts: FragmentStage's, then model_frag_env_cube and the intent ones.
+    enum : int { kFragEnvCube = 17, kIntentOpaque, kIntentOpaqueUvr, kIntentTest, kIntentTestUvr, kIntentFade, kIntentFadeUvr,
+                 kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kFragmentPrograms };
+    SceGxmShaderPatcherId intent_fragment_ids_[kFragmentPrograms] = {}; // (kIntentOpaque and after)
+    bool intent_ = false, trilinear_ = true;
+    SceneKind scene_kind_ = kOtherTarget;
+    struct Counts {
+        u32 scenes = 0;
+        u32 vertex_draws[kVertexPrograms] = {}, vertex_triangles[kVertexPrograms] = {};
+        u32 fragment_draws[kFragmentPrograms] = {}, fragment_triangles[kFragmentPrograms] = {};
+    } counts_[kSceneKinds];
+    SceGxmShaderPatcherId vertex_ids_[kVertexPrograms] = {}; // by VertexStage, then the lean two, then the intent five
     SceGxmShaderPatcherId env_cube_id_ = nullptr; // model_frag_env_cube
     bool env_cube_ = false;
+    bool env_sphere_ = false;
     SceGxmShaderPatcherId fragment_ids_[17] = {}; // by FragmentStage
     std::unordered_map<u64, SDL_GPUGraphicsPipeline*> pipelines_;
-    SceGxmVertexProgram* vertex_programs_[7][2] = {}; // as vertex_ids_, for 16-bit and 32-bit indices
+    SceGxmVertexProgram* vertex_programs_[kVertexPrograms][2] = {}; // as vertex_ids_, for 16-bit and 32-bit indices
     SceGxmVertexProgram* quad_vertex_ = nullptr;
     SceGxmFragmentProgram* resample_fragment_ = nullptr;
     // Released textures' structs, with the device frame they were released in: kept until a later frame, so a draw of

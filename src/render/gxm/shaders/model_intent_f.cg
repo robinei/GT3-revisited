@@ -1,0 +1,130 @@
+// The model's fragment programs by intent: what GT3's GS settings mean, drawn directly, where model_f.cg reproduces the
+// GS's 8-bit arithmetic. The Vita draws with these unless GT3R_GXM_EXACT=1 (render/gxm/gpu3d.cpp, Gpu3D::make_pipeline
+// has which stage takes which); the desktop has no such programs. Built per variant by compile_shaders.py (MODELS), with
+// -fastprecision (the colours are half floats; the texture coordinates stay floats):
+//   model_frag_i_opaque (NO_DISCARD): model_frag_fast_opaque and model_frag_opaque, the draws that cannot discard;
+//   model_frag_i_test (none): model_frag_fast, with the alpha test and the far plane;
+//   model_frag_i_fade (FADE): model_frag_plain, with DrawItem::fade as well;
+//   model_frag_i_opaque_uvr, _test_uvr, _fade_uvr (with UVR): the same with a texture region (model_frag_fast_uvr and its
+//   kin; the Plain and Opaque stages' draws that have one, which the pass encoder picks by the draw's uniforms);
+//   model_frag_i_filter (FILTER): model_frag_filter, the wet road's blur and composite;
+//   model_frag_i_env_cube (ENV): model_frag_env_cube, the car reflection read from the cube;
+//   model_frag_i_env_sphere (ENV SPHERE): the car reflection read from a sphere map (env_ground.w 3).
+//
+// The GS's settings, as every one of these draws them (the blend, the depth and stencil tests and the frame alpha are the
+// pipeline's, render/pipeline_state.cpp, and the same as model_f.cg's):
+// - TEX0's function MODULATE: the texel times the vertex colour, the GS's 0x80 as 1.0 (so up to 255 / 128 times the
+//   texel), clamped at white. The vertex program has the colour times its lighting already (model_v.cg's INTENT mains).
+// - The fog: the colour mixed towards the fog's by the share the vertex program computed (one multiply-add).
+// - The alpha test: one clip with the far plane's, where the pipeline can discard at all (not NO_DISCARD). The reference
+//   is the GS's; a texel at it falls on the GS's side (a quarter of an 8-bit step of margin).
+// - The picture's scale (View3D's picture_coefficients): the colour times a constant, less a constant.
+//
+// Where they differ from model_f.cg, on purpose:
+// - Nothing is floored to 8 bits between the steps, and the 5-bit frame buffer of GT3's reflection map (output_mode.x) is
+//   not quantised: at most one 8-bit level of difference a step, no banding added.
+// - The colour, the lighting and the fog are interpolated with perspective (the GS: linear on the screen), so the guard
+//   band's pieces are not needed and the GPU clips (View3D's Vita half does not search for them with these programs).
+// - The texture is the sampler's (bilinear, trilinear): the wet road's picture is not filtered by hand from four reads.
+// - A texture region's inset follows the mip level by the footprint's longer axis (no rounding to a power of two, no
+//   anisotropic taps: the Vita's samplers have none).
+// - DrawItem::fade's dither is a noise by the pixel, not the 4 x 4 ordered table: as many pixels drawn, another pattern.
+// - The reflection's direction and weight are computed per vertex (as GT3's VU does), not per pixel.
+//
+// Uniform buffer 1: IntentFragment, what the draw's uniforms decide, which the pass encoder computes once a draw from the
+// block View3D pushes (FastFragmentUniforms or FragmentUniforms: render/gxm/pass_encoder_gxm.h, intent_fragment). psp2cgc
+// would run the choices among uniforms in every pixel (12 instructions for the alpha test's window alone).
+// Samplers: TEXUNIT0 the model's texture, TEXUNIT1 the environment cube (ENV), TEXUNIT2 the sphere map (ENV SPHERE).
+// Varyings (model_v.cg's INTENT mains): TEXCOORD0 the texture coordinates, TEXCOORD1 the colour (times the lighting; the
+// reflection's weight), TEXCOORD2 x the share of its own colour the fog leaves, y < 0 beyond GT3's far plane, TEXCOORD3
+// the reflection's direction (ENV).
+
+uniform sampler2D u_tex : TEXUNIT0;
+
+struct IntentFragment {
+    float4 fog;   // rgb: the fog's colour (0 without fog, and for the passes fogged to black); w: 1 with fog
+    float4 scale; // rgb: the colour's factor (the tint, the picture's scale); w: the alpha's
+    float4 offs;  // x: the colour's offset (subtracted), y: the alpha's (added), z: 1 - fog.w,
+                  // w (ENV): the reflectivity where the pass under the reflection failed its alpha test
+    float4 test;  // x, y: the alpha test, a pixel kept where alpha x + y >= 0 (alpha above the reference: 1, - ref; the
+                  // inverse: - 1, ref; none: 0, 1); z, w: DrawItem::fade, kept where noise z + w >= 0.
+                  // ENV: x the alpha under which the pass below failed, y 1 with the inverse test, z 1 - 1.5 y, w the
+                  // alpha from which TEST.DATE drops the pixel
+#ifdef UVR
+    // The texture region (model_f.cg's region_uv), an axis without one open: the bounds with no inset and with the
+    // most, and the inset a texel of the mip level.
+    float4 lo;    // xy: the lower bound, zw: what it may not pass
+    float4 hi;    // xy: the upper bound, zw: what it may not pass
+    float4 inset; // xy: the lower bound's inset a level's texel (0: an edge of the texture), zw: the upper's
+    float4 size;  // xy: the texture's size in texels (0: the sampler reads the base level only)
+#endif
+};
+uniform IntentFragment u : BUFFER[1];
+
+#ifndef ENV
+half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEXCOORD2
+#ifdef FADE
+           , float4 frag_coord : WPOS
+#endif
+           ) : COLOR {
+#ifdef UVR
+    // Half a texel of the mip level in from each edge that has a neighbour: the level's texel is the footprint's longer
+    // axis in texels (at least half a one: the base level's half texel), which bounds the coarser level trilinear reads.
+    float2 duv_dx = ddx(v_uv), duv_dy = ddy(v_uv);
+    float2 px = duv_dx * u.size.xy, py = duv_dy * u.size.xy;
+    float level = max(sqrt(max(dot(px, px), dot(py, py))), 0.5);
+    float2 uv = clamp(v_uv, min(u.lo.xy + level * u.inset.xy, u.lo.zw), max(u.hi.xy - level * u.inset.zw, u.hi.zw));
+    half4 t = tex2D<half4>(u_tex, uv, duv_dx, duv_dy);
+#else
+    half4 t = tex2D<half4>(u_tex, v_uv);
+#endif
+#ifdef FILTER
+    half a = v_color.a; // (the GS's filtered picture has no alpha: model_f.cg's gs_bilinear)
+#else
+    half a = t.a * v_color.a;
+#endif
+#if !defined(NO_DISCARD) && !defined(FILTER)
+    // The far plane and the alpha test in one clip (which drops a pixel where its argument is negative).
+    half test = min(v_fog.y, a * (half)u.test.x + (half)u.test.y);
+#ifdef FADE
+    // DrawItem::fade: the share of the pixels drawn, picked by a noise of the pixel.
+    test = min(test, (half)(frac(52.9829189 * frac(dot(frag_coord.xy, float2(0.06711056, 0.00583715)))) * u.test.z + u.test.w));
+#endif
+    clip(test);
+#endif
+    half3 f = u.fog.rgb;
+    half3 c = saturate(t.rgb * v_color.rgb);
+    c = f + (c - f) * (half)(v_fog.x * u.fog.w + u.offs.z);
+    return half4(c * (half3)u.scale.rgb - (half)u.offs.x, a * (half)u.scale.w + (half)u.offs.y);
+}
+
+#else // ENV
+
+#ifdef SPHERE
+uniform sampler2D u_sphere : TEXUNIT2;
+#else
+uniform samplerCUBE u_env : TEXUNIT1;
+#endif
+
+// The car reflection pass (PS2 ALPHA Cs x Ad + Cd: the pipeline's blend), read from the cube in the direction the vertex
+// program computed (SPHERE: from the sphere map, where that direction in eye space projects: model_f.cg's lookup), times
+// its weight, fogged to black. The texture's alpha is the reflectivity; where the pass under it
+// failed its alpha test the weight is offs.w, and with the inverse test only those pixels are drawn. TEST.DATE: no pixel
+// at full alpha.
+half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEXCOORD2, float3 v_refl : TEXCOORD3) : COLOR {
+    half ta = tex2D<half4>(u_tex, v_uv).a;
+    half under = ta < (half)u.test.x ? 1.0 : 0.0;
+    ta = ta + ((half)u.offs.w - ta) * under;
+    half ad = v_color.a * ta;
+    clip(min(v_fog.y, min(under * (half)u.test.y + (half)u.test.z, (half)u.test.w - ad)));
+#ifdef SPHERE
+    float3 e = normalize(v_refl) + float3(0.0, 0.0, 1.0);
+    half3 env = tex2D<half4>(u_sphere, float2(0.5, 0.5) + float2(0.5, -0.5) * e.xy * rsqrt(max(dot(e, e), 1e-8))).rgb;
+#else
+    half3 env = texCUBE<half4>(u_env, v_refl).rgb;
+#endif
+    half3 c = saturate(env * v_color.rgb) * (half)(v_fog.x * u.fog.w + u.offs.z);
+    return half4(c * (half3)u.scale.rgb - (half)u.offs.x, ad * (half)u.scale.w);
+}
+
+#endif

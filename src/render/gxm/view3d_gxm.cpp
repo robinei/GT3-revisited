@@ -143,6 +143,18 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     if (has_depth_reset(items)) ensure_quad();
     gxm::Gpu3D& g = gpu3d();
     g.set_env_cube(opt.env_cube && !opt.env_sphere); // (View3D::encode: env_ground.w 1 or 2)
+    g.set_env_sphere(opt.env_sphere != nullptr);     // (env_ground.w 3)
+    g.set_scene_kind(guard ? gxm::Gpu3D::kMainView : gxm::Gpu3D::kOtherTarget); // (`guard`: View3D::draw's picture)
+    // The guard band's pieces exist for the GS's colours, which it interpolates linearly on the screen: a piece's span,
+    // not the triangle's. Its near plane is the projection's, and the far plane is cut in every pixel without it
+    // (model_v.cg). The intent programs interpolate with perspective, which is the same however a triangle is clipped: the
+    // GPU clips, and the search for the pieces is not made. (GT3R_GXM_GUARD=0 through args.txt's --env: none with the
+    // exact programs either, to measure what the pieces cost.)
+    static const bool guard_wanted = [] {
+        const char* e = std::getenv("GT3R_GXM_GUARD");
+        return !e || *e != '0';
+    }();
+    guard = guard && guard_wanted && !g.intent();
     // `display`: in the display buffer's own scene, over what the 2D renderer drew there and under what it draws next.
     if (display) {
         if (!g.begin_display_scene(w, h)) return false;
@@ -313,6 +325,8 @@ SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawI
     if (has_depth_reset(items)) ensure_quad();
     gxm::Gpu3D& g = gpu3d();
     g.set_env_cube(false); // (o.env_cube is none: the gradient)
+    g.set_env_sphere(false);
+    g.set_scene_kind(gxm::Gpu3D::kEnvCube);
     guard_on_ = false, hdr_active_ = false, osp_pass_ = 0, one_sample_pass_ = false;
     for (int f = 0; f < 6; ++f) {
         if (!(faces & (1u << f))) continue;

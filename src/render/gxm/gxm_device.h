@@ -129,10 +129,13 @@ public:
         uint64_t draws_2d = 0, vertices_2d = 0, textures_made = 0, texture_bytes = 0;
     };
     Timing& timing() { return timing_; }
+    // Called after each "GPU:" line with the period's frames: the 3D's own counts (Gpu3D::log_counts).
+    void set_timing_hook(void (*hook)(uint64_t frames)) { timing_hook_ = hook; }
 
 private:
     void log_timing(uint64_t now_us);
     Timing timing_;
+    void (*timing_hook_)(uint64_t frames) = nullptr;
     DeviceOptions options_;
     SceGxmContext* context_ = nullptr;
     SceGxmRenderTarget* render_target_ = nullptr;
