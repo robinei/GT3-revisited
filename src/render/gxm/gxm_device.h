@@ -116,7 +116,20 @@ public:
     SceGxmMultisampleMode multisample() const { return options_.msaa4x ? SCE_GXM_MULTISAMPLE_4X : SCE_GXM_MULTISAMPLE_NONE; }
     uint64_t frame() const { return frame_; }
 
+    // Where the CPU waited on the GPU or the display, summed over a period; end_frame logs a "GPU:" line every ten seconds.
+    struct Timing {
+        uint64_t frames = 0, fence_us = 0, begin_us = 0, queue_us = 0, finish_us = 0;
+        uint32_t finishes = 0, queue_blocked = 0; // frames whose queueing waited over a millisecond
+        uint64_t scenes = 0;
+        uint32_t scenes_max = 0;
+        size_t ring_peak = 0;
+        uint32_t ring_full = 0;
+        uint64_t start_us = 0;
+    };
+
 private:
+    void log_timing(uint64_t now_us);
+    Timing timing_;
     DeviceOptions options_;
     SceGxmContext* context_ = nullptr;
     SceGxmRenderTarget* render_target_ = nullptr;

@@ -5,7 +5,10 @@
 #include "base/log.h"
 
 #include <psp2/display.h>
+#include <psp2/kernel/processmgr.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -25,7 +28,19 @@ bool ok(int result, const char* what) {
 struct SwapData {
     void* address;
     unsigned width, height, stride;
+    uint64_t submitted_us; // (end_frame's time: the display thread's figures below)
 };
+
+uint64_t now_us() { return sceKernelGetProcessTimeWide(); }
+
+// The display thread's figures for Device::log_timing: each frame's submission to its flip (the GPU's time, and the wait
+// for the flip before it), and the flips by the vblanks since the one before (1, 2, 3, 4 or more).
+struct FlipStats {
+    std::atomic<uint64_t> flips{0}, submit_to_flip_us{0}, max_us{0};
+    std::atomic<uint32_t> vblanks[4] = {};
+    int last_vcount = -1; // (the display thread's own)
+};
+FlipStats flip_stats;
 
 void display_callback(const void* data) {
     const auto* swap = static_cast<const SwapData*>(data);
@@ -36,8 +51,18 @@ void display_callback(const void* data) {
     fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
     fb.width = swap->width;
     fb.height = swap->height;
+    const uint64_t waited = now_us() - swap->submitted_us;
+    flip_stats.flips.fetch_add(1, std::memory_order_relaxed);
+    flip_stats.submit_to_flip_us.fetch_add(waited, std::memory_order_relaxed);
+    if (waited > flip_stats.max_us.load(std::memory_order_relaxed)) flip_stats.max_us.store(waited, std::memory_order_relaxed);
     sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
     sceDisplayWaitVblankStart(); // one swap a vsync: the queue holds the rest
+    const int vcount = sceDisplayGetVcount();
+    if (flip_stats.last_vcount >= 0) {
+        const int n = std::clamp(vcount - flip_stats.last_vcount, 1, 4);
+        flip_stats.vblanks[n - 1].fetch_add(1, std::memory_order_relaxed);
+    }
+    flip_stats.last_vcount = vcount;
 }
 
 void* patcher_host_alloc(void*, SceSize size) { return std::malloc(size); }
@@ -289,7 +314,9 @@ void Device::begin_frame(bool begin_back) {
     const unsigned slice = unsigned(frame_ % kDisplayBuffers);
     if (fence_value_[slice]) {
         SceGxmNotification wait{&fence_[slice], fence_value_[slice]};
+        const uint64_t t = now_us();
         sceGxmNotificationWait(&wait);
+        timing_.fence_us += now_us() - t;
     }
     for (const Release& r : releases_[slice]) r.pool->release(r.p);
     releases_[slice].clear();
@@ -302,12 +329,14 @@ void Device::begin_frame(bool begin_back) {
 void Device::begin_scene(const Surface* surface) {
     if (!in_frame_) return;
     if (in_scene_) end_scene();
+    const uint64_t t = now_us(); // (it waits when the target's scenes in flight are all taken, or on the display's sync)
     if (surface) {
         sceGxmBeginScene(context_, 0, surface->target, nullptr, nullptr, nullptr, &surface->color, surface->depth);
     } else {
         // The display's sync object on every scene on the back buffer, as SDL's Vita renderer does.
         sceGxmBeginScene(context_, 0, render_target_, nullptr, nullptr, syncs_[back_], &surfaces_[back_], &depth_surface_);
     }
+    timing_.begin_us += now_us() - t;
     scene_surface_ = surface;
     in_scene_ = true;
     ++scenes_;
@@ -342,9 +371,34 @@ bool Device::finished(uint64_t f) const {
     return fence_[f % kDisplayBuffers] >= uint32_t(f + 1);
 }
 
+// One line for the period: the CPU's waits a frame (for the slice's last frame, for a scene, to queue the flip, in finish),
+// the submissions' way to the flip, the flips' spacing in vblanks, the scenes and the frame ring's peak.
+void Device::log_timing(uint64_t now) {
+    const Timing& t = timing_;
+    const double n = double(std::max<uint64_t>(t.frames, 1));
+    const uint64_t flips = flip_stats.flips.exchange(0, std::memory_order_relaxed);
+    const uint64_t flip_us = flip_stats.submit_to_flip_us.exchange(0, std::memory_order_relaxed);
+    const uint64_t flip_max = flip_stats.max_us.exchange(0, std::memory_order_relaxed);
+    uint32_t v[4];
+    for (int i = 0; i < 4; ++i) v[i] = flip_stats.vblanks[i].exchange(0, std::memory_order_relaxed);
+    LOG_INFO("GPU: %llu frames in %.1f s; waits ms a frame: fence %.2f, begin scene %.2f, queue %.2f (over 1 ms in %u), finish %.2f (%u "
+             "calls); submit to flip %.1f ms mean, %.1f max; flips at 1/2/3/4+ vblanks %u/%u/%u/%u; scenes %.1f a frame, %u at most; "
+             "frame ring peak %zu of %zu KiB%s",
+             static_cast<unsigned long long>(t.frames), double(now - t.start_us) / 1e6, double(t.fence_us) / 1e3 / n,
+             double(t.begin_us) / 1e3 / n, double(t.queue_us) / 1e3 / n, t.queue_blocked, double(t.finish_us) / 1e3 / n, t.finishes,
+             flips ? double(flip_us) / 1e3 / double(flips) : 0.0, double(flip_max) / 1e3, v[0], v[1], v[2], v[3], double(t.scenes) / n,
+             t.scenes_max, t.ring_peak / 1024, options_.frame_ring / 1024,
+             t.ring_full ? (", " + std::to_string(t.ring_full) + " allocations refused").c_str() : "");
+    timing_ = {};
+    timing_.start_us = now;
+}
+
 void Device::finish() {
     if (in_scene_) end_scene();
+    const uint64_t t = now_us();
     sceGxmFinish(context_);
+    timing_.finish_us += now_us() - t;
+    ++timing_.finishes;
 }
 
 void Device::release_later(Pool& pool, void* p) {
@@ -357,8 +411,9 @@ void Device::release_later(Pool& pool, void* p) {
 
 void* Device::frame_alloc(size_t bytes, size_t align) {
     const size_t at = align_up(ring_used_, align);
-    if (at + bytes > options_.frame_ring) return nullptr;
+    if (at + bytes > options_.frame_ring) return ++timing_.ring_full, nullptr;
     ring_used_ = at + bytes;
+    timing_.ring_peak = std::max(timing_.ring_peak, ring_used_);
     return ring_base_ + size_t(frame_ % kDisplayBuffers) * options_.frame_ring + at;
 }
 
@@ -371,8 +426,17 @@ void Device::end_frame() {
     sceGxmEndScene(context_, nullptr, &done);
     in_scene_ = false;
     sceGxmPadHeartbeat(&surfaces_[back_], syncs_[back_]);
-    const SwapData swap{display_[back_].base, options_.width, options_.height, align_up(options_.width, 64)};
+    const uint64_t t = now_us();
+    const SwapData swap{display_[back_].base, options_.width, options_.height, align_up(options_.width, 64), t};
     sceGxmDisplayQueueAddEntry(syncs_[front_], syncs_[back_], &swap);
+    const uint64_t queued = now_us();
+    timing_.queue_us += queued - t;
+    if (queued - t > 1000) ++timing_.queue_blocked;
+    ++timing_.frames;
+    timing_.scenes += scenes_;
+    timing_.scenes_max = std::max(timing_.scenes_max, scenes_);
+    if (!timing_.start_us) timing_.start_us = queued;
+    if (queued - timing_.start_us >= 10'000'000) log_timing(queued);
     front_ = back_;
     back_ = (back_ + 1) % kDisplayBuffers;
     ++frame_;
