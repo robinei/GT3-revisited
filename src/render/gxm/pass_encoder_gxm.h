@@ -43,10 +43,10 @@ public:
         }
     }
     void push_vertex_uniforms(u32 slot, const void* data, u32 size) {
-        if (const void* m = uniforms(vertex_uniforms_[slot & 1], data, size)) sceGxmSetVertexUniformBuffer(ctx_, slot, m);
+        if (const void* m = uniforms(data, size)) sceGxmSetVertexUniformBuffer(ctx_, slot, m);
     }
     void push_fragment_uniforms(u32 slot, const void* data, u32 size) {
-        if (const void* m = uniforms(fragment_uniforms_[slot & 1], data, size)) sceGxmSetFragmentUniformBuffer(ctx_, slot, m);
+        if (const void* m = uniforms(data, size)) sceGxmSetFragmentUniformBuffer(ctx_, slot, m);
     }
     void bind_buffers(SDL_GPUBuffer* vertices, SDL_GPUBuffer* indices, SDL_GPUIndexElementSize index_size) {
         vertices_ = vertices, indices_ = indices;
@@ -65,22 +65,14 @@ public:
     }
 
 private:
-    struct Pushed {
-        u8 bytes[640]; // a cached copy (the ring is uncached: slow to read back)
-        u32 size = 0;  // 0: nothing pushed
-    };
-    // The slot's block: none (the one pushed before kept) when the bytes are the same (most draws of an item share them),
-    // else a copy in the frame's ring. None, and the slot left as it was, when the ring is full.
-    const void* uniforms(Pushed& last, const void* data, u32 size) {
-        if (last.size == size && std::memcmp(last.bytes, data, size) == 0) return nullptr;
+    // The slot's block: a copy in the frame's ring (View3D::encode pushes only what changed). None, and the slot left as it
+    // was, when the ring is full.
+    const void* uniforms(const void* data, u32 size) {
         auto* m = static_cast<u8*>(device_.frame_alloc(size, 16));
         if (!m) return nullptr;
         std::memcpy(m, data, size);
-        if (size <= sizeof last.bytes) std::memcpy(last.bytes, data, size), last.size = size;
-        else last.size = 0;
         return m;
     }
-    Pushed vertex_uniforms_[2], fragment_uniforms_[2];
     gxm::Gpu3D& gpu_;
     gxm::Device& device_;
     SceGxmContext* ctx_;
