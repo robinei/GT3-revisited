@@ -98,7 +98,19 @@ void View3D::release_target() {
 
 void View3D::release_dof_levels() {}
 void View3D::release_accumulation() { accum_count_ = 0; }
-bool View3D::read_picture(std::vector<u32>&, int&, int&) { return false; }
+// The last picture drawn (color_'s used corner), read once the GPU has finished: a photo's or a capture's, so the wait
+// and the uncached reads do not matter. Opaque (texel alpha is reflectivity).
+bool View3D::read_picture(std::vector<u32>& rgba, int& w, int& h) {
+    if (!color_ || !color_->data || used_w_ <= 0 || used_h_ <= 0) return false;
+    gpu3d().device().finish();
+    const size_t pw = size_t(used_w_), ph = size_t(used_h_);
+    rgba.resize(pw * ph);
+    for (size_t y = 0; y < ph; ++y)
+        std::memcpy(rgba.data() + y * pw, static_cast<const u8*>(color_->data) + y * color_->stride, pw * 4);
+    for (u32& c : rgba) c |= 0xFF000000u;
+    w = int(pw), h = int(ph);
+    return true;
+}
 
 SDL_GPUTexture* View3D::placeholder_cube() {
     if (placeholder_cube_) return placeholder_cube_;
