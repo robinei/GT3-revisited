@@ -48,4 +48,12 @@ bool is_mobile() {
 #endif
 }
 
+bool light_defaults() {
+#if defined(__vita__)
+    return true;
+#else
+    return is_mobile();
+#endif
+}
+
 } // namespace gt3r::platform

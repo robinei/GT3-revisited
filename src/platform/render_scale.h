@@ -44,7 +44,14 @@ float dynamic_ceiling(int pixel_w, int pixel_h);
 // without 2x (Mali) get 4x instead (GpuContext::set_msaa), not none.
 int default_msaa(bool mobile);
 
-// True on Android and iOS builds.
+// True on Android and iOS builds: the phones' and tablets' behaviour (touch controls, the whole screen, no command line,
+// the system's file pickers).
 bool is_mobile();
+
+// The lighter rendering defaults, for GPUs and CPUs of a phone's class: true on Android, iOS and the PS Vita. The settings
+// that follow it (MSAA, car detail, scenery sort, car reflections, weather, depth of field, showroom wheels, the smoke's
+// and the menu car stage's pictures) keep their values set by hand. The Vita is not mobile: it has buttons, a command
+// line (args.txt) and no file pickers.
+bool light_defaults();
 
 } // namespace gt3r::platform

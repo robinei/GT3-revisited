@@ -276,7 +276,7 @@ std::string App::automatic_value(const std::string& key, const std::string& othe
 
 int App::msaa() const {
     if (const auto v = device_value("msaa")) return std::atoi(v->c_str());
-    return render::msaa_setting(config_, platform::is_mobile());
+    return render::msaa_setting(config_, platform::light_defaults());
 }
 
 race::RenderingPasses App::rendering_passes() const {

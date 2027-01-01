@@ -309,11 +309,11 @@ bool App::init(int argc, char** argv) {
     bool use_gpu = gpu_cfg != "0" && gpu_cfg != "off";
     gpu_opts.gles = gpu_cfg == "gles" || gpu_cfg == "gles_driver";
     gpu_opts.angle = gpu_cfg != "gles_driver";
-    gpu_opts.msaa = render::msaa_setting(config_, platform::is_mobile());
+    gpu_opts.msaa = render::msaa_setting(config_, platform::light_defaults());
     if (auto v = config_.get("video", "anisotropy")) gpu_opts.anisotropy = std::atoi(v->c_str());
     gpu_opts.texture_compression = texture_compression();
-    gpu_opts.scenery_sort = render::scenery_sort_on(scenery_sort(), platform::is_mobile());
-    gpu_opts.stencil = render::wants_per_pixel(car_reflections(), platform::is_mobile()); // (the cars' reflections per pixel)
+    gpu_opts.scenery_sort = render::scenery_sort_on(scenery_sort(), platform::light_defaults());
+    gpu_opts.stencil = render::wants_per_pixel(car_reflections(), platform::light_defaults()); // (the cars' reflections per pixel)
     if (auto v = config_.get("video", "vsync")) gpu_opts.vsync = *v != "0";
     if (windowless_) gpu_opts.vsync = false; // nothing presented: --pace paces the frames
     if (device_test) gpu_opts.vsync = false;
@@ -723,7 +723,7 @@ void App::set_fullscreen(bool on) {
 }
 
 render::VideoSettings App::video_settings() const {
-    render::VideoSettings s = render::video_settings_snapshot(config_, platform::is_mobile());
+    render::VideoSettings s = render::video_settings_snapshot(config_, platform::light_defaults());
     s.msaa = gpu_ ? gpu_->msaa() : msaa();
     s.car_detail = render::car_detail_word(car_detail());
     s.car_reflections = car_reflections_on();
@@ -930,7 +930,7 @@ void App::set_aspect(platform::Aspect a) {
 render::CarDetail App::car_detail() const {
     if (const auto v = device_value("car_detail"))
         if (const auto d = render::parse_car_detail(*v)) return *d;
-    return render::car_detail_setting(config_, platform::is_mobile());
+    return render::car_detail_setting(config_, platform::light_defaults());
 }
 
 bool App::texture_compression() const { return render::texture_compression_setting(config_); }
@@ -944,19 +944,19 @@ render::ScenerySort App::scenery_sort() const { return render::scenery_sort_sett
 
 void App::set_scenery_sort(render::ScenerySort s) {
     config_.set("video", "scenery_sort", render::scenery_sort_word(s));
-    if (gpu_) gpu_->set_scenery_sort(render::scenery_sort_on(s, platform::is_mobile()));
+    if (gpu_) gpu_->set_scenery_sort(render::scenery_sort_on(s, platform::light_defaults()));
     save_config();
 }
 render::CarReflections App::car_reflections() const { return render::car_reflections_setting(config_); }
 
 bool App::per_pixel_reflections() const {
-    return gpu_ && render::per_pixel_reflections(car_reflections(), platform::is_mobile(), gpu_->stencil());
+    return gpu_ && render::per_pixel_reflections(car_reflections(), platform::light_defaults(), gpu_->stencil());
 }
 
 bool App::generate_mod_lods() const { return render::generate_mod_lods_setting(config_); }
 
 std::string App::depth_of_field() const {
-    return to_lower(config_.get("video", "depth_of_field").value_or(platform::is_mobile() ? "off" : "high"));
+    return to_lower(config_.get("video", "depth_of_field").value_or(platform::light_defaults() ? "off" : "high"));
 }
 
 bool App::sharp_menu_models() const {
@@ -976,7 +976,7 @@ SDL_Point App::menu_model_size() const {
 }
 
 bool App::showroom_wheels() const {
-    return to_lower(config_.get("video", "showroom_wheels").value_or(platform::is_mobile() ? "off" : "on")) == "on";
+    return to_lower(config_.get("video", "showroom_wheels").value_or(platform::light_defaults() ? "off" : "on")) == "on";
 }
 
 bool App::dynamic_resolution() const {
