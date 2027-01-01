@@ -8,6 +8,7 @@
 
 #include "base/log.h"
 #include "render/gxm/gpu3d.h"
+#include "render/screen_batch.h"
 #include "render/gxm/renderer2d.h"
 #include "render/view3d_internal.h"
 
@@ -126,6 +127,9 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     composed_.texture = wrapper_;
     composed_.src = {0, 0, float(pw), float(ph)};
     composite(renderer, rect, opt);
+    // The screen overlay (the glare, lamp glows, a mod course's weather) laid over the composited view with the 2D
+    // renderer, under the HUD: the desktop draws it into the scene, under the post grade (none here).
+    if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
 }
 
 bool View3D::draw_to(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
