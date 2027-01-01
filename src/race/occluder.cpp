@@ -73,7 +73,12 @@ bool cross_triangle(const Vec3& o, const Vec3& d, const Vec3& a, const Vec3& e1,
 
 } // namespace
 
-void Occluder::add(const std::vector<scene::Mesh>& meshes, int lod, const std::vector<scene::Texture>* textures) {
+// One mesh's triangles: `vertices` and `indices` are its own (a primitive's first_index counts from `indices`), `t` its
+// transform (column-major). The model's meshes and a GpuModel's kept geometry both come through here, so the triangles are
+// the same numbers whichever they are read from.
+void Occluder::add_mesh(const std::array<float, 16>& t, const scene::Vertex* vertices, size_t vertex_count, const u32* indices,
+                        size_t index_count, const std::vector<scene::Primitive>& primitives,
+                        const std::vector<scene::Texture>* textures) {
     // A texture's alpha map, made once for each set of texels.
     auto alpha_map = [&](const scene::Texture& tex) -> const AlphaMap* {
         if (tex.width == 0 || tex.height == 0 || tex.rgba.size() < size_t(tex.width) * tex.height) return nullptr;
@@ -89,46 +94,94 @@ void Occluder::add(const std::vector<scene::Mesh>& meshes, int lod, const std::v
         maps_.push_back(std::move(map));
         return maps_.back().get();
     };
-    for (const scene::Mesh& m : meshes) {
-        if (m.lod != lod) continue;
-        const auto& t = m.transform; // column-major
-        auto xf = [&](const scene::Vertex& v) {
-            const float* p = v.pos;
-            return Vec3{t[0] * p[0] + t[4] * p[1] + t[8] * p[2] + t[12], t[1] * p[0] + t[5] * p[1] + t[9] * p[2] + t[13],
-                        t[2] * p[0] + t[6] * p[1] + t[10] * p[2] + t[14]};
-        };
-        for (const scene::Primitive& pr : m.primitives) {
-            if (pr.flags & (scene::kAdditive | scene::kNoDepthWrite)) continue; // glows, sheen passes
-            // A cut-out: the renderer's alpha test (View3D: the primitive's threshold, else DrawOptions'
-            // blend_alpha_ref blended, alpha_ref opaque) on the texel alpha x the vertex alpha.
-            const AlphaMap* map = nullptr;
-            if ((pr.flags & scene::kAlphaTest) && textures && pr.texture >= 0 && size_t(pr.texture) < textures->size())
-                map = alpha_map((*textures)[size_t(pr.texture)]);
-            static const render::DrawOptions kDefaults;
-            const float ref = pr.alpha_ref >= 0 ? pr.alpha_ref
-                              : (pr.flags & scene::kAlphaBlend) ? kDefaults.blend_alpha_ref
-                                                                : kDefaults.alpha_ref;
-            for (u32 i = pr.first_index; i + 2 < pr.first_index + pr.index_count && i + 2 < m.indices.size(); i += 3) {
-                u32 a = m.indices[i], b = m.indices[i + 1], c = m.indices[i + 2];
-                if (a >= m.vertices.size() || b >= m.vertices.size() || c >= m.vertices.size()) continue;
-                const scene::Vertex &va = m.vertices[a], &vb = m.vertices[b], &vc = m.vertices[c];
-                Vec3 pa = xf(va), pb = xf(vb), pc = xf(vc);
-                u32 cut = kSolid;
-                if (map) {
-                    auto alpha = [](const scene::Vertex& v) { return float(v.color >> 24) / 255.0f; };
-                    Cut k;
-                    k.uv[0] = va.uv[0], k.uv[1] = va.uv[1];
-                    k.du1[0] = vb.uv[0] - va.uv[0], k.du1[1] = vb.uv[1] - va.uv[1];
-                    k.du2[0] = vc.uv[0] - va.uv[0], k.du2[1] = vc.uv[1] - va.uv[1];
-                    k.va = alpha(va), k.dva1 = alpha(vb) - k.va, k.dva2 = alpha(vc) - k.va;
-                    k.ref = ref, k.map = map;
-                    cut = u32(cuts_.size());
-                    cuts_.push_back(k);
-                }
-                tris_.push_back({pa, pb - pa, pc - pa, cut});
+    auto xf = [&](const scene::Vertex& v) {
+        const float* p = v.pos;
+        return Vec3{t[0] * p[0] + t[4] * p[1] + t[8] * p[2] + t[12], t[1] * p[0] + t[5] * p[1] + t[9] * p[2] + t[13],
+                    t[2] * p[0] + t[6] * p[1] + t[10] * p[2] + t[14]};
+    };
+    constexpr u32 kSkipped = scene::kAdditive | scene::kNoDepthWrite; // glows, sheen passes
+    const auto cut_out = [&](const scene::Primitive& pr) {
+        return (pr.flags & scene::kAlphaTest) && textures && pr.texture >= 0 && size_t(pr.texture) < textures->size();
+    };
+    for (const scene::Primitive& pr : primitives) {
+        if (pr.flags & kSkipped) continue;
+        // A cut-out: the renderer's alpha test (View3D: the primitive's threshold, else DrawOptions'
+        // blend_alpha_ref blended, alpha_ref opaque) on the texel alpha x the vertex alpha.
+        const AlphaMap* map = cut_out(pr) ? alpha_map((*textures)[size_t(pr.texture)]) : nullptr;
+        static const render::DrawOptions kDefaults;
+        const float ref = pr.alpha_ref >= 0 ? pr.alpha_ref
+                          : (pr.flags & scene::kAlphaBlend) ? kDefaults.blend_alpha_ref
+                                                            : kDefaults.alpha_ref;
+        for (u32 i = pr.first_index; i + 2 < pr.first_index + pr.index_count && i + 2 < index_count; i += 3) {
+            u32 a = indices[i], b = indices[i + 1], c = indices[i + 2];
+            if (a >= vertex_count || b >= vertex_count || c >= vertex_count) continue;
+            const scene::Vertex &va = vertices[a], &vb = vertices[b], &vc = vertices[c];
+            Vec3 pa = xf(va), pb = xf(vb), pc = xf(vc);
+            u32 cut = kSolid;
+            if (map) {
+                auto alpha = [](const scene::Vertex& v) { return float(v.color >> 24) / 255.0f; };
+                Cut k;
+                k.uv[0] = va.uv[0], k.uv[1] = va.uv[1];
+                k.du1[0] = vb.uv[0] - va.uv[0], k.du1[1] = vb.uv[1] - va.uv[1];
+                k.du2[0] = vc.uv[0] - va.uv[0], k.du2[1] = vc.uv[1] - va.uv[1];
+                k.va = alpha(va), k.dva1 = alpha(vb) - k.va, k.dva2 = alpha(vc) - k.va;
+                k.ref = ref, k.map = map;
+                cut = u32(cuts_.size());
+                cuts_.push_back(k);
             }
+            tris_.push_back({pa, pb - pa, pc - pa, cut});
         }
     }
+}
+
+// Room for the triangles `primitives` add, exactly (at most: a triangle naming a vertex its mesh lacks is left out), and
+// for the cut-outs among them. Grown by doubling, a city course's 550,000 triangles took three times their 22 MiB while
+// the last doubling copied them.
+void Occluder::count(const std::vector<scene::Primitive>& primitives, size_t index_count, bool textures, size_t& tris, size_t& cuts) {
+    for (const scene::Primitive& pr : primitives) {
+        if (pr.flags & (scene::kAdditive | scene::kNoDepthWrite)) continue;
+        const size_t n = pr.first_index < index_count ? std::min<size_t>(pr.index_count, index_count - pr.first_index) / 3 : 0;
+        tris += n;
+        if ((pr.flags & scene::kAlphaTest) && textures && pr.texture >= 0) cuts += n;
+    }
+}
+
+void Occluder::add(const std::vector<scene::Mesh>& meshes, int lod, const std::vector<scene::Texture>* textures) {
+    size_t tris = 0, cuts = 0;
+    for (const scene::Mesh& m : meshes)
+        if (m.lod == lod) count(m.primitives, m.indices.size(), textures != nullptr, tris, cuts);
+    tris_.reserve(tris_.size() + tris), cuts_.reserve(cuts_.size() + cuts);
+    for (const scene::Mesh& m : meshes) {
+        if (m.lod != lod) continue;
+        add_mesh(m.transform, m.vertices.data(), m.vertices.size(), m.indices.data(), m.indices.size(), m.primitives, textures);
+    }
+}
+
+void Occluder::add(const render::GpuModel& model, int lod, const std::vector<scene::Texture>* textures) {
+    const render::GpuModel::Geometry* g = model.geometry();
+    if (!g) return;
+    const std::vector<render::GpuModel::MeshInfo>& meshes = model.meshes();
+    // A mesh's vertices and indices: up to the next mesh's.
+    const auto spans = [&](size_t mi, size_t& v0, size_t& vn, size_t& i0, size_t& in) {
+        v0 = size_t(meshes[mi].vertex_offset), i0 = meshes[mi].index_offset;
+        const size_t v1 = mi + 1 < meshes.size() ? size_t(meshes[mi + 1].vertex_offset) : g->vertices.size();
+        const size_t i1 = mi + 1 < meshes.size() ? meshes[mi + 1].index_offset : g->indices.size();
+        const bool ok = v0 <= v1 && v1 <= g->vertices.size() && i0 <= i1 && i1 <= g->indices.size();
+        vn = ok ? v1 - v0 : 0, in = ok ? i1 - i0 : 0;
+    };
+    size_t tris = 0, cuts = 0, v0, vn, i0, in;
+    for (size_t mi = 0; mi < meshes.size(); ++mi)
+        if (meshes[mi].lod == lod) spans(mi, v0, vn, i0, in), count(meshes[mi].primitives, in, textures != nullptr, tris, cuts);
+    tris_.reserve(tris_.size() + tris), cuts_.reserve(cuts_.size() + cuts);
+    // (The textures are the caller's for this call alone: no alpha map is looked up by texels that are gone, before or
+    // after, whose address another model's may have by then.)
+    map_of_.clear();
+    for (size_t mi = 0; mi < meshes.size(); ++mi) {
+        if (meshes[mi].lod != lod) continue;
+        spans(mi, v0, vn, i0, in);
+        add_mesh(meshes[mi].transform.m, g->vertices.data() + v0, vn, g->indices.data() + i0, in, meshes[mi].primitives, textures);
+    }
+    map_of_.clear();
 }
 
 // A binned surface-area split per node (16 bins on the axis where the centres spread most),
@@ -216,9 +269,21 @@ void Occluder::build() {
         todo.push_back({right_node, split, t.first + t.count - split, t.depth + 1});
         todo.push_back({left_node, t.first, split - t.first, t.depth + 1});
     }
-    std::vector<Tri> sorted(tris_.size());
-    for (size_t i = 0; i < refs.size(); ++i) sorted[i] = tris_[refs[i].tri];
-    tris_ = std::move(sorted);
+    // The triangles into the leaves' order (triangle i: the one refs[i] names), where they are: each cycle of the order
+    // walked once, a triangle moved at a time. (A second list of them was another 22 MiB on a city course.)
+    for (u32 i = 0; i < refs.size(); ++i) {
+        if (refs[i].tri == i) continue;
+        const Tri first = tris_[i];
+        u32 at = i;
+        while (refs[at].tri != i) {
+            const u32 from = refs[at].tri;
+            tris_[at] = tris_[from];
+            refs[at].tri = at;
+            at = from;
+        }
+        tris_[at] = first;
+        refs[at].tri = at;
+    }
 }
 
 bool Occluder::blocked(const Vec3& o, const Vec3& d, float max_dist) const {

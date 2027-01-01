@@ -9,6 +9,7 @@
 // tested primitives: tree cards, fences) hide only where their texel passes the alpha test, as
 // on the GS, where a failing texel writes no depth: a ray through a gap goes on.
 
+#include "render/gpu_model.h"
 #include "render/math3d.h"
 #include "scene/model.h"
 
@@ -25,6 +26,10 @@ public:
     // its cut-outs with their texels' alpha (the model's textures; without them, solid).
     void add(const scene::Model& model, int lod = 0) { add(model.meshes, lod, &model.textures); }
     void add(const std::vector<scene::Mesh>& meshes, int lod = 0, const std::vector<scene::Texture>* textures = nullptr);
+    // The same triangles from a model on the GPU that keeps its geometry (GpuModel::geometry(); without it, none), with
+    // the textures of the scene::Model it was made from: for a caller that lets that model go once it is uploaded (a
+    // course's scenery, some 70 MiB of it on a city course).
+    void add(const render::GpuModel& model, int lod, const std::vector<scene::Texture>* textures);
     // Builds the tree over the triangles added so far.
     void build();
     bool empty() const { return tris_.empty(); }
@@ -62,11 +67,14 @@ private:
         float ref;
         const AlphaMap* map;
     };
+    void add_mesh(const std::array<float, 16>& transform, const scene::Vertex* vertices, size_t vertex_count, const u32* indices,
+                  size_t index_count, const std::vector<scene::Primitive>& primitives, const std::vector<scene::Texture>* textures);
+    static void count(const std::vector<scene::Primitive>& primitives, size_t index_count, bool textures, size_t& tris, size_t& cuts);
     // Whether triangle `t` hides at barycentric (u, v).
     bool solid_at(const Tri& t, float u, float v) const;
     std::vector<Cut> cuts_;
     std::vector<std::unique_ptr<AlphaMap>> maps_;
-    std::vector<std::pair<const void*, const AlphaMap*>> map_of_; // by texels, shared between models
+    std::vector<std::pair<const void*, const AlphaMap*>> map_of_; // by texels, shared between models (while those texels live: add)
     // A tree node: its box; a leaf holds tris_[first, first + count), an inner node (count 0)
     // has its children at `first` and `first` + 1.
     struct Node {

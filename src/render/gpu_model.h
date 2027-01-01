@@ -33,6 +33,10 @@ public:
     // triangles GT3 clips at the guard band (DrawItem::guard_band).
     // `wireframe`: also build a unique-edge line index list per mesh (ModelViewer wireframe).
     GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry = false, bool wireframe = false);
+    // The same from a model the caller gives up: its meshes are let go as soon as the buffers' contents are made of
+    // them, before anything is uploaded (a course's scenery: tens of MiB that the upload would otherwise stand beside).
+    // Its textures are left (their texels are shared with whoever else holds them).
+    GpuModel(GpuContext& ctx, scene::Model&& model, bool keep_geometry = false, bool wireframe = false);
     // A model whose geometry changes (update_geometry), drawn with `textures`' textures (shared:
     // that model must outlive this one; texture indices are its). Empty until the first update.
     GpuModel(GpuContext& ctx, const GpuModel& textures);
@@ -234,6 +238,8 @@ public:
     bool rt_blas_pending() const;
 
 private:
+    // The constructors' work.
+    void build(const scene::Model& model, scene::Model* taken, bool wireframe);
     // The constructor's GPU part (deferred on a thread with a DeferredUploads installed).
     void upload(const std::vector<scene::Vertex>& vertices, const std::vector<u32>& indices,
                 const std::vector<scene::Texture>& textures);

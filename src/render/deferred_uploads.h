@@ -13,8 +13,13 @@ namespace gt3r::render {
 class DeferredUploads {
 public:
     void add(std::function<void()> work) { work_.push_back(std::move(work)); }
+    // Each upload's own copy of what it sends (a model's vertices, indices and texels) goes as soon as it is sent: held
+    // until the last one ran, a whole course was on the CPU and on the GPU at once.
     void run() {
-        for (std::function<void()>& w : std::exchange(work_, {})) w();
+        for (std::function<void()>& w : std::exchange(work_, {})) {
+            w();
+            w = nullptr;
+        }
     }
     // This thread's, or nullptr (upload at once).
     static DeferredUploads*& current() {

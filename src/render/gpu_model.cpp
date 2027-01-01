@@ -46,6 +46,17 @@ std::shared_ptr<RtBlasBuild> start_rt_build(const GpuContext& ctx, const scene::
 
 GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry, bool wireframe)
     : ctx_(&ctx), device_(ctx.device()), keep_(keep_geometry) {
+    build(model, nullptr, wireframe);
+}
+
+GpuModel::GpuModel(GpuContext& ctx, scene::Model&& model, bool keep_geometry, bool wireframe)
+    : ctx_(&ctx), device_(ctx.device()), keep_(keep_geometry) {
+    build(model, &model, wireframe);
+}
+
+// `taken`: `model` again, the caller's to give up: its meshes go once they are in the buffers' lists.
+void GpuModel::build(const scene::Model& model, scene::Model* taken, bool wireframe) {
+    GpuContext& ctx = *ctx_;
     std::vector<scene::Vertex> vertices;
     std::vector<u32> indices;
     assemble(model.meshes, model.textures.size(), wireframe, vertices, indices, meshes_);
@@ -61,6 +72,7 @@ GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometr
         textures_.push_back(ti);
     }
     rt_build_ = start_rt_build(ctx, model);
+    if (taken) taken->meshes = {}; // (nothing below reads them)
     if (DeferredUploads* d = DeferredUploads::current()) { // (uploaded later, by run() on the GPU's thread)
         if (keep_) geometry_ = {vertices, indices}, geometry_.fill_positions();
         pending_ = std::make_shared<char>();
