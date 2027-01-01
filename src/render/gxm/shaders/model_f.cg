@@ -174,7 +174,8 @@ float2 region_uv(float2 uv, float2 duv_dx, float2 duv_dy) {
 float3 env_weight(float3 view, float3 n) {
     float vn = min(dot(view, n), 0.0);
     if (u.env_c0.w > 0.5) return u.env_c0.rgb + u.env_c1.rgb * vn;
-    return (1.0 + u.env_sky.w * vn).xxx;
+    float k = 1.0 + u.env_sky.w * vn;
+    return float3(k, k, k);
 }
 
 #if defined(FX) || defined(GS_FILTER)
@@ -338,7 +339,7 @@ void shade() {
         float3 r = float3(dot(u.view_row0.xyz, rw), dot(u.view_row1.xyz, rw), dot(cross(u.view_row0.xyz, u.view_row1.xyz), rw));
         float m = max(length(r + float3(0.0, 0.0, 1.0)), 1e-4);
         float2 uv = float2(0.5 + 0.5 * r.x / m, 0.5 - 0.5 * r.y / m);
-        float4 vc = float4(min(v_color.rgb * env_weight(view, n), (255.0 / 128.0).xxx), v_color.a);
+        float4 vc = float4(min(v_color.rgb * env_weight(view, n), float3(255.0 / 128.0, 255.0 / 128.0, 255.0 / 128.0)), v_color.a);
         float4 t = tex2D<float4>(u_tex, uv);
         float4 c = float4(gs_color(gs_texel(t.rgb) * vc.rgb), t.a * vc.a) * u.tint;
         if (u.params.z > 0.5) c.a = v_color.a * u.tint.a; // additive layer: full weight (Ad = 1)
@@ -359,7 +360,7 @@ void shade() {
         float3 view = normalize(v_world - u.camera_pos.xyz);
         float3 w = env_weight(view, n);
         float3 env = reflection_env(reflect(view, n));
-        float3 env_raw = gs_texel(env) * min(v_color.rgb * w, (255.0 / 128.0).xxx) * u.params.z;
+        float3 env_raw = gs_texel(env) * min(v_color.rgb * w, float3(255.0 / 128.0, 255.0 / 128.0, 255.0 / 128.0)) * u.params.z;
         float3 rgb = gs_color(env_raw);
         if (u.fog_color.w > 0.0) rgb = gs_fog(rgb, float3(0.0, 0.0, 0.0), fog_amount());
         o_color = float4(rgb, ad * u.tint.a);
@@ -470,7 +471,7 @@ float4 main(float3 in_normal : TEXCOORD0, float2 in_uv : TEXCOORD1, float4 v_col
     float3 view = normalize(v_world - u.camera_pos.xyz);
     float3 w = env_weight(view, n);
     float3 env = reflection_env(reflect(view, n));
-    float3 env_raw = gs_texel(env) * min(v_color.rgb * w, (255.0 / 128.0).xxx) * u.params.z;
+    float3 env_raw = gs_texel(env) * min(v_color.rgb * w, float3(255.0 / 128.0, 255.0 / 128.0, 255.0 / 128.0)) * u.params.z;
     float3 rgb = gs_color(env_raw);
     if (u.fog_color.w > 0.0) rgb = gs_fog(rgb, float3(0.0, 0.0, 0.0), v_fog);
     rgb = rgb + rgb * u.picture.x - u.picture.y;
