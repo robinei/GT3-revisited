@@ -160,6 +160,13 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     }
     auto px = [](float v) { return std::clamp(int(std::lround(v)), 1, 4096); };
     int pw = px(rect.w * sx), ph = px(rect.h * sy);
+    // A view over the whole logical screen is drawn over the whole screen, pixel for pixel (960 x 544): the letterbox's
+    // rounding (847 x 480 at 1.1333) would leave it a pixel or two narrower, and the 2D around it keeps its aspect.
+    int ow = 0, oh = 0;
+    const bool whole = opt.fixed_width <= 0 && lw > 0 && lh > 0 && std::fabs(rect.x) < 0.5f && std::fabs(rect.y) < 0.5f &&
+                       std::fabs(rect.w - float(lw)) < 1.0f && std::fabs(rect.h - float(lh)) < 1.0f &&
+                       !SDL_RenderClipEnabled(renderer) && SDL_GetRenderOutputSize(renderer, &ow, &oh) && ow > 0 && oh > 0;
+    if (whole) pw = ow, ph = oh;
     if (opt.fixed_width > 0 && opt.fixed_height > 0) pw = opt.fixed_width, ph = opt.fixed_height;
     flush_batch();
     if (!ensure_target(renderer, pw, ph)) return;
@@ -167,7 +174,13 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     if (!scene_gxm(color_, pw, ph, view, proj, eye, items, opt, true)) return;
     composed_.texture = wrapper_;
     composed_.src = {0, 0, float(pw), float(ph)};
-    composite(renderer, rect, opt);
+    if (whole) {
+        SDL_SetRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
+        composite(renderer, {0, 0, float(pw), float(ph)}, opt);
+        SDL_SetRenderLogicalPresentation(renderer, lw, lh, mode);
+    } else {
+        composite(renderer, rect, opt);
+    }
     // The screen overlay (the glare, lamp glows, a mod course's weather) laid over the composited view with the 2D
     // renderer, under the HUD: the desktop draws it into the scene, under the post grade (none here).
     if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
