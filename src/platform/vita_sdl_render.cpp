@@ -53,6 +53,10 @@ void vector_from_window(const RenderView& v, float wx, float wy, float* x, float
 
 } // namespace
 
+namespace gt3r::render::gxm {
+Renderer2D* renderer2d_of(SDL_Renderer* r) { return mine(r) ? g_renderer : nullptr; }
+} // namespace gt3r::render::gxm
+
 // clang-format off
 #define REAL(ret, name, ...) extern "C" ret __real_##name(__VA_ARGS__); extern "C" ret __wrap_##name(__VA_ARGS__)
 // clang-format on

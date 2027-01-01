@@ -77,6 +77,17 @@ bool Pool::create(const char* name, Kind kind, size_t bytes, SceGxmMemoryAttribF
     return true;
 }
 
+bool Pool::create_up_to(const char* name, Kind kind, size_t bytes, size_t least, size_t leave, SceGxmMemoryAttribFlags gpu_access) {
+    const SceKernelMemBlockType type = type_of(kind);
+    for (size_t b = align_up(bytes, granule(type)); b > least; b -= std::min(b - least, size_t(8) << 20)) {
+        const SceUID probe = sceKernelAllocMemBlock(name, type, b, nullptr); // (quietly: a refusal is expected)
+        if (probe < 0) continue;
+        sceKernelFreeMemBlock(probe);
+        return create(name, kind, b - leave >= least && b > leave ? b - leave : b, gpu_access);
+    }
+    return create(name, kind, least, gpu_access);
+}
+
 void Pool::destroy() {
     if (uid_ < 0) return;
     sceGxmUnmapMemory(base_);
@@ -218,16 +229,17 @@ bool Device::create(const DeviceOptions& options) {
     if (!ok(sceGxmShaderPatcherCreate(&pp, &patcher_), "sceGxmShaderPatcherCreate")) return patcher_ = nullptr, destroy(), false;
 
     // The pools, and the ring for what frames write.
-    if (!cdram_.create("gxm cdram pool", Pool::Kind::Cdram, options.cdram_pool, SCE_GXM_MEMORY_ATTRIB_RW) ||
-        !main_.create("gxm main pool", Pool::Kind::MainUncached, options.main_pool, SCE_GXM_MEMORY_ATTRIB_READ) ||
-        !alloc_block(ring_, "gxm frame ring", uncached, options.frame_ring * kDisplayBuffers, Block::Gpu, SCE_GXM_MEMORY_ATTRIB_READ))
+    // (The ring first: the pools take what memory is left, up to their sizes.)
+    if (!alloc_block(ring_, "gxm frame ring", uncached, options.frame_ring * kDisplayBuffers, Block::Gpu, SCE_GXM_MEMORY_ATTRIB_READ) ||
+        !cdram_.create_up_to("gxm cdram pool", Pool::Kind::Cdram, options.cdram_pool, 16u << 20, 0, SCE_GXM_MEMORY_ATTRIB_RW) ||
+        !main_.create_up_to("gxm main pool", Pool::Kind::MainUncached, options.main_pool, 8u << 20, 16u << 20, SCE_GXM_MEMORY_ATTRIB_READ))
         return destroy(), false;
     ring_base_ = static_cast<uint8_t*>(ring_.base);
     fence_ = sceGxmGetNotificationRegion() + kFenceBase;
     for (unsigned i = 0; i < kDisplayBuffers; ++i) fence_[i] = 0, fence_value_[i] = 0;
 
     LOG_INFO("gxm: %ux%u%s, %u display buffers, pools %zu MiB video + %zu MiB main, %zu KiB a frame", w, h, options.msaa4x ? " 4x MSAA" : "",
-             kDisplayBuffers, options.cdram_pool >> 20, options.main_pool >> 20, options.frame_ring >> 10);
+             kDisplayBuffers, cdram_.size() >> 20, main_.size() >> 20, options.frame_ring >> 10);
     return true;
 }
 
@@ -277,7 +289,7 @@ void Device::begin_scene(const Surface* surface) {
     if (!in_frame_) return;
     if (in_scene_) end_scene();
     if (surface) {
-        sceGxmBeginScene(context_, 0, surface->target, nullptr, nullptr, nullptr, &surface->color, nullptr);
+        sceGxmBeginScene(context_, 0, surface->target, nullptr, nullptr, nullptr, &surface->color, surface->depth);
     } else {
         // The display's sync object on every scene on the back buffer, as SDL's Vita renderer does.
         sceGxmBeginScene(context_, 0, render_target_, nullptr, nullptr, syncs_[back_], &surfaces_[back_], &depth_surface_);

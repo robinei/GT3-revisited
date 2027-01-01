@@ -65,6 +65,12 @@ public:
 
     Texture2D* create_texture(SDL_PixelFormat format, SDL_TextureAccess access, int w, int h);
     void destroy_texture(Texture2D* t);
+    // A texture over `gxm` (w x h, RGBA8), whose memory is another's (the 3D renderer's targets: GpuContext's wrap_texture).
+    Texture2D* wrap(const SceGxmTexture& gxm, int w, int h);
+    // Sends what is batched and ends the scene, for a 3D scene on another surface (its frame begun if it was not).
+    void end_scene();
+    // In the scene the 3D renderer began: every pixel (in its region clip) set to `c`, nothing else tested or written.
+    void fill_scene(const SDL_FColor& c);
     bool update_texture(Texture2D* t, const SDL_Rect* rect, const void* pixels, int pitch);
     bool update_yuv(Texture2D* t, const SDL_Rect* rect, const uint8_t* y, int y_pitch, const uint8_t* u, int u_pitch, const uint8_t* v,
                     int v_pitch);
@@ -150,6 +156,9 @@ private:
     State texture_state(Texture2D* t, bool wrap_u, bool wrap_v, SDL_BlendMode blend) const;
     Point to_point(float x, float y, float u, float v, const SDL_FColor& c) const;
 };
+
+// The renderer SDL_CreateRenderer(window, "vita gxm") made (platform/vita_sdl_render.cpp); null for another.
+Renderer2D* renderer2d_of(SDL_Renderer* r);
 
 } // namespace gt3r::render::gxm
 

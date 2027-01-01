@@ -28,6 +28,9 @@ public:
         MainUncached, // main memory the CPU writes and the GPU reads: dynamic buffers, the shader patcher's buffer
     };
     bool create(const char* name, Kind kind, size_t bytes, SceGxmMemoryAttribFlags gpu_access);
+    // The largest of `bytes`, `bytes` - 8 MiB .. `least` the system grants (its limits differ between the Vita, the PS TV
+    // and Vita3K), less `leave` (what the system needs later: threads' stacks) when that is still `least` or more.
+    bool create_up_to(const char* name, Kind kind, size_t bytes, size_t least, size_t leave, SceGxmMemoryAttribFlags gpu_access);
     void destroy();
     void* allocate(size_t bytes, size_t align = 16);
     void release(void* p);
@@ -45,15 +48,17 @@ private:
 struct Surface {
     SceGxmRenderTarget* target = nullptr;
     SceGxmColorSurface color{};
+    const SceGxmDepthStencilSurface* depth = nullptr; // (3D targets')
     unsigned width = 0, height = 0;
 };
 
 struct DeviceOptions {
     unsigned width = 960, height = 544;
     bool msaa4x = false;         // 4x multisampling, resolved as the scene ends (Vita3K resolves it wrongly)
-    size_t cdram_pool = 64u << 20;  // textures and targets beyond the display buffers
-    size_t main_pool = 16u << 20;   // GPU-readable main memory (static vertex and index buffers)
-    size_t frame_ring = 4u << 20;   // per frame in flight, for what a frame writes
+    // (Sized for the 3D's uncompressed textures, a course's several hundred: to shrink as they are compressed.)
+    size_t cdram_pool = 96u << 20;  // textures and targets beyond the display buffers (the Vita's CDRAM: 128 MiB)
+    size_t main_pool = 48u << 20;   // GPU-readable main memory (vertex and index buffers, the textures CDRAM lacks room for)
+    size_t frame_ring = 8u << 20;   // per frame in flight, for what a frame writes (the 3D's uniforms)
 };
 
 class Device {

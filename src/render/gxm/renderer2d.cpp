@@ -231,12 +231,61 @@ Texture2D* Renderer2D::create_texture(SDL_PixelFormat format, SDL_TextureAccess 
     return t;
 }
 
+Texture2D* Renderer2D::wrap(const SceGxmTexture& gxm, int w, int h) {
+    if (free_.empty()) {
+        SDL_SetError("gxm 2D: more than %u textures", kMaxTextures);
+        return nullptr;
+    }
+    Texture2D* t = free_.back();
+    *t = Texture2D{};
+    t->pub.format = SDL_PIXELFORMAT_RGBA32, t->pub.w = w, t->pub.h = h, t->pub.refcount = 1;
+    t->gxm = gxm;
+    t->blend = SDL_BLENDMODE_BLEND;
+    t->live = true;
+    free_.pop_back();
+    return t;
+}
+
+void Renderer2D::end_scene() {
+    if (!device_.in_frame()) {
+        device_.begin_frame(false);
+        vertices_ = nullptr, indices_ = nullptr;
+        vertex_cap_ = index_cap_ = vertex_start_ = vertex_end_ = index_start_ = index_end_ = 0;
+    }
+    flush();
+    if (device_.in_scene()) device_.end_scene();
+    state_set_ = false;
+}
+
+void Renderer2D::fill_scene(const SDL_FColor& c) {
+    auto* v = static_cast<Vertex*>(device_.frame_alloc(4 * sizeof(Vertex), 16));
+    auto* idx = static_cast<uint16_t*>(device_.frame_alloc(6 * sizeof(uint16_t), 16));
+    if (!v || !idx) return;
+    auto to_u8 = [](float f) { return uint32_t(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+    const uint32_t rgba = to_u8(c.r) | to_u8(c.g) << 8 | to_u8(c.b) << 16 | to_u8(c.a) << 24;
+    const float xy[4][2] = {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}};
+    for (int i = 0; i < 4; ++i) v[i] = {xy[i][0], xy[i][1], 0, 0, rgba};
+    const uint16_t order[6] = {0, 1, 2, 1, 3, 2};
+    std::memcpy(idx, order, sizeof order);
+    SceGxmContext* ctx = device_.context();
+    sceGxmSetVertexProgram(ctx, fill_vp_);
+    sceGxmSetFragmentProgram(ctx, fragment_program(kFill, SDL_BLENDMODE_NONE));
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
+    sceGxmSetVertexStream(ctx, 0, v);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, idx, 6);
+    state_set_ = false;
+}
+
 void Renderer2D::destroy_texture(Texture2D* t) {
     if (!t->live) return;
     if (--t->pub.refcount > 0) return;
     if (state_.texture == t) flush(), state_.texture = nullptr;
     if (target_ == t) set_target(nullptr);
-    device_.release_later(*t->pool, t->data);
+    if (t->pool) device_.release_later(*t->pool, t->data); // (none: wrap's)
     if (t->props) SDL_DestroyProperties(t->props);
     *t = Texture2D{};
     free_.push_back(t);
@@ -318,6 +367,13 @@ void Renderer2D::ensure_scene() {
     sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
     sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    // What the 3D renderer's scenes set (render/gxm/gpu3d.cpp), the 2D's own again: the whole surface, no stencil or bias.
+    const float hw = float(want ? want->width : device_.options().width) * 0.5f;
+    const float hh = float(want ? want->height : device_.options().height) * 0.5f;
+    sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.5f, 0.5f);
+    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 0, 0);
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
 }
 
 void Renderer2D::bind(const State& s) {
