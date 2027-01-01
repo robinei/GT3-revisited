@@ -63,6 +63,12 @@ AppContainer app_container(std::string_view p) {
 bool is_absolute_disc_path(std::string_view p) {
     if (p.empty()) return false;
     if (is_uri(p)) return true;
+#if defined(__vita__)
+    // The Vita names its drives: ux0:, uma0:, app0:, ...
+    if (const size_t colon = p.find(':'); colon >= 2 && colon != std::string_view::npos &&
+                                          std::all_of(p.begin(), p.begin() + colon, [](char c) { return std::isalnum((unsigned char)c); }))
+        return true;
+#endif
     if (is_sep(p[0])) return true; // POSIX root, or \\server\share
     return has_drive_letter(p) && p.size() >= 3 && is_sep(p[2]);
 }
