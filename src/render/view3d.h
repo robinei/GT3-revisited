@@ -568,7 +568,11 @@ public:
     // refresh (+X, -X, +Y, -Y, +Z, -Z). Returns the cube (null on failure).
     SDL_GPUTexture* render_env_cube(const Vec3& pos, const std::vector<DrawItem>& items, const DrawOptions& options,
                                     int size = 128, unsigned faces = 0x3F);
+#if defined(__vita__)
+    SDL_GPUTexture* env_cube() const { return cube_copy_ ? cube_copy_ : cube_; }
+#else
     SDL_GPUTexture* env_cube() const { return cube_; }
+#endif
 
     // Renders `items` into offscreen buffer `slot` (0..3; `w` x `h`, cleared to `options.clear`,
     // own depth) and returns it for sampling (DrawItem::texture); null on failure.
@@ -919,6 +923,7 @@ private:
     // The Vita's one scene of a picture (render/gxm/view3d_gxm.cpp).
     bool scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
                    const std::vector<DrawItem>& items, const DrawOptions& opt);
+    SDL_GPUTexture* cube_copy_ = nullptr; // the cube sampled in Vita3K (render/gxm/view3d_gxm.cpp)
 #endif
     // Photo mode's running mean (DrawOptions::accumulate): accum_count_ pictures of
     // accum_w_ x accum_h_ in the corner of a target-sized texture.
