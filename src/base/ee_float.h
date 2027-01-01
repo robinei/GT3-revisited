@@ -126,33 +126,24 @@ GT3R_EE_INLINE u32 bits(float f) {
     return b;
 }
 #if GT3R_EE_NATIVE
-// Native arithmetic (the GT3R_EE_NATIVE build option): ee::F's operators use the host's float unit instead of the EE's
-// rules, for CPUs too slow to step races with the integer model below. The PS2's edges stay, so no Inf or NaN reaches the
-// game: an exponent-0 operand or result is a signed zero, an overflow is +-max, a division by zero +-max with the signs'
-// xor, sqrt takes |a|. Rounding is the thread's (round to nearest unless it sets round toward zero, which is closer to the
-// EE's chopping). Results differ from the EE's in the last bits, so a race soon parts from one stepped with exact
-// arithmetic: replays, online races and the tests that compare against the PS2 need exact builds. The functions on raw
-// bits above (ee::add, ee::mul, ...) stay exact.
-GT3R_EE_INLINE float native_in(u32 a) {
-    const u32 e = a & 0x7F800000u;
-    if (!e) return host(a & 0x80000000u);
-    if (e == 0x7F800000u) return host((a & 0x80000000u) | 0x7F7FFFFFu); // exponent 255 is ordinary on the EE: the host's max
-    return host(a);
-}
-GT3R_EE_INLINE u32 native_out(float r) {
-    const u32 b = bits(r);
-    const u32 e = b & 0x7F800000u;
-    if (!e) return b & 0x80000000u;
-    if (e == 0x7F800000u) return (b & 0x80000000u) | 0x7FFFFFFFu;
-    return b;
-}
-GT3R_EE_INLINE u32 add(u32 a, u32 b) { return native_out(native_in(a) + native_in(b)); }
-GT3R_EE_INLINE u32 mul(u32 a, u32 b) { return native_out(native_in(a) * native_in(b)); }
+// Native arithmetic (the GT3R_EE_NATIVE build option): ee::F's operators are the host's float instructions, for CPUs too
+// slow to step races with the integer model below. Nothing is checked in integer registers, so values stay in float
+// registers between operations. Two of the PS2's edges stay, being cheap: a division by zero gives +-max with the signs'
+// xor, and sqrt takes |a|. The others are left to the host: exponent-0 values are zeros where the thread flushes to zero
+// (the Vita's default FPSCR does), and an overflow is +-Inf rather than +-max (no race comes near 2^128). Rounding is the
+// thread's (round to nearest unless it sets round toward zero, which is closer to the EE's chopping). Results differ from
+// the EE's in the last bits, so a race soon parts from one stepped with exact arithmetic: replays, online races and the
+// tests that compare against the PS2 need exact builds. The functions on raw bits above (ee::add, ee::mul, ...) stay
+// exact.
+GT3R_EE_INLINE u32 add(u32 a, u32 b) { return bits(host(a) + host(b)); }
+GT3R_EE_INLINE u32 sub(u32 a, u32 b) { return bits(host(a) - host(b)); }
+GT3R_EE_INLINE u32 mul(u32 a, u32 b) { return bits(host(a) * host(b)); }
 GT3R_EE_INLINE u32 div(u32 a, u32 b) {
-    if (!(b & 0x7F800000u)) return ((a ^ b) & 0x80000000u) | 0x7FFFFFFFu;
-    return native_out(native_in(a) / native_in(b));
+    const float d = host(b);
+    if (d == 0.0f) return ((a ^ b) & 0x80000000u) | 0x7F7FFFFFu;
+    return bits(host(a) / d);
 }
-GT3R_EE_INLINE u32 sqrt(u32 a) { return native_out(std::sqrt(std::fabs(native_in(a)))); }
+GT3R_EE_INLINE u32 sqrt(u32 a) { return bits(__builtin_sqrtf(__builtin_fabsf(host(a)))); }
 #else
 // Add and multiply in integer registers only: on phone cores moving values between the integer and float register files
 // costs more than the arithmetic (Hiby R4, Cortex-A73: 9 / 4 ns per independent add / mul against 17 / 9 ns through
@@ -223,6 +214,28 @@ GT3R_EE_INLINE s32 key(u32 x) {
 }
 } // namespace fast
 
+#if GT3R_EE_NATIVE
+GT3R_EE_INLINE F operator+(F a, F b) { return F::raw(fast::add(a.bits, b.bits)); }
+GT3R_EE_INLINE F operator-(F a, F b) { return F::raw(fast::sub(a.bits, b.bits)); }
+GT3R_EE_INLINE F operator*(F a, F b) { return F::raw(fast::mul(a.bits, b.bits)); }
+GT3R_EE_INLINE F operator/(F a, F b) { return F::raw(fast::div(a.bits, b.bits)); }
+GT3R_EE_INLINE F operator-(F a) { return F::raw(fast::bits(-fast::host(a.bits))); }
+GT3R_EE_INLINE F& operator+=(F& a, F b) { return a = a + b; }
+GT3R_EE_INLINE F& operator-=(F& a, F b) { return a = a - b; }
+GT3R_EE_INLINE F& operator*=(F& a, F b) { return a = a * b; }
+GT3R_EE_INLINE bool operator==(F a, F b) { return fast::host(a.bits) == fast::host(b.bits); }
+GT3R_EE_INLINE bool operator!=(F a, F b) { return fast::host(a.bits) != fast::host(b.bits); }
+GT3R_EE_INLINE bool operator<(F a, F b) { return fast::host(a.bits) < fast::host(b.bits); }
+GT3R_EE_INLINE bool operator<=(F a, F b) { return fast::host(a.bits) <= fast::host(b.bits); }
+GT3R_EE_INLINE bool operator>(F a, F b) { return fast::host(a.bits) > fast::host(b.bits); }
+GT3R_EE_INLINE bool operator>=(F a, F b) { return fast::host(a.bits) >= fast::host(b.bits); }
+GT3R_EE_INLINE F abs(F a) { return F::raw(fast::bits(__builtin_fabsf(fast::host(a.bits)))); }
+GT3R_EE_INLINE F sqrt(F a) { return F::raw(fast::sqrt(a.bits)); } // sqrt(|a|)
+inline F rsqrt(F a, F b) { return F::raw(rsqrt(a.bits, b.bits)); } // a / sqrt(|b|)
+// The PS2's multiply-add, the product rounded first: two instructions (no fused multiply-add).
+GT3R_EE_INLINE F madd(F acc, F b, F c) { return acc + b * c; }
+GT3R_EE_INLINE F msub(F acc, F b, F c) { return acc - b * c; }
+#else
 GT3R_EE_INLINE F operator+(F a, F b) { return F::raw(fast::add(a.bits, b.bits)); }
 GT3R_EE_INLINE F operator-(F a, F b) { return F::raw(fast::add(a.bits, neg(b.bits))); }
 GT3R_EE_INLINE F operator*(F a, F b) { return F::raw(fast::mul(a.bits, b.bits)); }
@@ -249,6 +262,7 @@ GT3R_EE_INLINE F msub(F acc, F b, F c) {
     const F p = b * c;
     return (p.bits & 0x7FFFFFFFu) == 0x7FFFFFFFu ? F::raw(ee::msub(acc.bits, b.bits, c.bits)) : acc - p;
 }
+#endif
 inline F max(F a, F b) { return a >= b ? a : b; }
 inline F min(F a, F b) { return a <= b ? a : b; }
 GT3R_EE_INLINE s32 to_int(F a) { return fast::to_int(a.bits); }        // truncates, saturates
