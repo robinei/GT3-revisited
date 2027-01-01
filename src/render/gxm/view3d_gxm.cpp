@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace gt3r::render {
 
@@ -22,6 +24,8 @@ using namespace view3d_internal;
 View3D::~View3D() {
     release_target();
     gpu3d().release_texture(placeholder_cube_);
+    gpu3d().release_texture(cube_);
+    gpu3d().release_texture(cube_copy_);
     gpu3d().release_buffer(quad_vb_);
     gpu3d().release_buffer(quad_ib_);
 }
@@ -81,6 +85,7 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     gxm::Gpu3D& g = gpu3d();
     g.begin_scene(target, w, h);
     g.renderer2d().fill_scene({opt.clear[0], opt.clear[1], opt.clear[2], opt.clear[3]});
+    sceGxmSetFrontStencilRef(g.device().context(), 1); // (the frame alpha's full bit: PipelineKey::stencil)
     guard_on_ = false;
     hdr_active_ = false;
     osp_pass_ = 0;
@@ -130,8 +135,77 @@ bool View3D::blur_to(SDL_GPUTexture*, int, int, SDL_GPUTexture*, SDL_GPUTexture*
     return false;
 }
 
-SDL_GPUTexture* View3D::render_env_cube(const Vec3&, const std::vector<DrawItem>&, const DrawOptions&, int, unsigned) {
-    return nullptr;
+bool View3D::ensure_cube(int size) {
+    if (cube_ && cube_size_ == size) return true;
+    gpu3d().release_texture(cube_);
+    cube_ = gpu3d().create_cube_target(unsigned(size));
+    cube_size_ = cube_ ? size : 0;
+    return cube_ != nullptr;
+}
+
+// As the desktop's (view3d.cpp): the six faces' scenes, each into its face of the cube.
+SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawItem>& items, const DrawOptions& opt, int size,
+                                        unsigned faces) {
+    if (!ensure_cube(size)) return nullptr;
+    static const Vec3 kDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    static const Vec3 kUp[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
+    Mat4 proj = perspective(1.5707963f, 1.0f, 0.1f, std::max(opt.draw_distance, 10.0f) * 1.5f);
+    for (int c = 0; c < 4; ++c) proj.at(0, c) = -proj.at(0, c);
+    DrawStats keep = stats_;
+    DrawOptions o = opt;
+    o.env_cube = nullptr;
+    o.mirrored = !opt.mirrored;
+    cube_placed_.clear();
+    for (const DrawItem& item : items) {
+        const GpuModel* model = item.model;
+        if (!model || !model->valid() || item.cinema_class == 2 || item.spin_mask_shape || item.offscreen_depth == 1) continue;
+        const int lod = item_lod(item, o);
+        const float max_dist = item.draw_distance >= 0 ? item.draw_distance : o.draw_distance;
+        for_each_mesh(item, [&](size_t mi) {
+            const GpuModel::MeshInfo& mesh = model->meshes()[mi];
+            if (lod >= 0 && mesh.lod != lod) return;
+            const Placed m = place(item, mesh, pos);
+            if (!item.background && !item.helper && max_dist > 0 && m.dist - m.radius > max_dist) return;
+            cube_placed_.push_back({&item, &mesh, m.world, m.center, m.radius, m.dist, m.scale});
+        });
+    }
+    if (!opt.env_cube) placeholder_cube();
+    if (has_depth_reset(items)) ensure_quad();
+    gxm::Gpu3D& g = gpu3d();
+    guard_on_ = false, hdr_active_ = false, osp_pass_ = 0, one_sample_pass_ = false;
+    for (int f = 0; f < 6; ++f) {
+        if (!(faces & (1u << f))) continue;
+        g.begin_scene(cube_, size, size, f);
+        g.renderer2d().fill_scene({opt.clear[0], opt.clear[1], opt.clear[2], 1.0f});
+        sceGxmSetFrontStencilRef(g.device().context(), 1);
+        frame_alpha_written_ = false;
+        spin_rects_.clear();
+        spin_px_ = 0;
+        encode(nullptr, nullptr, look_at(pos, pos + kDir[f], kUp[f]), proj, pos, items, o, Items::All, &cube_placed_);
+        g.end_scene();
+    }
+    stats_ = keep;
+    ctx_.note_target_drawn(cube_);
+    // Vita3K samples a texture over a surface it has drawn from its own copy of the surface, not as a cube: there
+    // (GT3R_GXM_CUBE_COPY=1, through args.txt's --env) the cube is sampled from a copy. The Vita samples the faces where
+    // they were drawn (swizzled surfaces are swizzled textures); the copy, read from uncached memory, is too slow there.
+    static const bool copy_cube = [] {
+        const char* e = std::getenv("GT3R_GXM_CUBE_COPY");
+        return e && *e == '1';
+    }();
+    if (copy_cube) {
+        if (!cube_copy_ || cube_copy_->bytes != cube_->bytes) {
+            gpu3d().release_texture(cube_copy_);
+            cube_copy_ = gpu3d().create_cube_copy(*cube_);
+        }
+        if (cube_copy_) {
+            g.device().finish();
+            std::memcpy(cube_copy_->data, cube_->data, cube_->bytes);
+            ctx_.note_target_drawn(cube_copy_);
+            return cube_copy_;
+        }
+    }
+    return cube_;
 }
 
 SDL_GPUTexture* View3D::render_offscreen(int, int, int, const Mat4&, const Mat4&, const Vec3&, const std::vector<DrawItem>&,

@@ -318,6 +318,7 @@ void Gpu3D::release_texture(SDL_GPUTexture* t) {
     Device& d = device();
     if (t->pool && t->data) d.release_later(*t->pool, t->data);
     if (t->depth_pool && t->depth_data) d.release_later(*t->depth_pool, t->depth_data);
+    delete[] t->faces;
     delete t; // (the GPU reads the memory, not this struct)
 }
 
@@ -458,10 +459,56 @@ bool Gpu3D::write_buffer(SDL_GPUBuffer* b, const void* data, u32 bytes, u32 offs
     return true;
 }
 
-void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h) {
+SDL_GPUTexture* Gpu3D::create_cube_target(unsigned size) {
+    if (!power_of_two(size) || size < 16 || size > 1024) return nullptr;
+    auto* t = new SDL_GPUTexture;
+    t->width = t->height = size, t->cube = true;
+    const size_t face = (size_t(size) * size * 4 + 2047) & ~size_t(2047); // (a large cube face: padded to 2 KiB)
+    t->bytes = face * 6;
+    t->data = alloc(t->bytes, 2048, t->pool, true);
+    const unsigned samples = (size + 31u) / 32u * 32u;
+    void* depth = alloc(size_t(samples) * samples * 4u, 256, t->depth_pool, true);
+    Device& d = device();
+    SceGxmRenderTarget* target = d.render_target(size, size);
+    bool ok = t->data && depth && target && t->pool == &d.cdram() &&
+              sceGxmTextureInitCube(&t->gxm, t->data, t->format, size, size, 0) >= 0 &&
+              sceGxmDepthStencilSurfaceInit(&t->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, samples, depth, nullptr) >= 0;
+    if (ok) {
+        t->faces = new gt3r::render::gxm::Surface[6];
+        for (int f = 0; f < 6 && ok; ++f) {
+            Surface& s = t->faces[f];
+            s.target = target, s.width = s.height = size, s.depth = &t->depth;
+            ok = sceGxmColorSurfaceInit(&s.color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_SWIZZLED, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                        SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, size, size, size, static_cast<u8*>(t->data) + face * f) >= 0;
+        }
+    }
+    t->depth_data = depth;
+    if (!ok) {
+        LOG_WARN("gxm 3D: no %u-texel cube target", size);
+        release_texture(t);
+        return nullptr;
+    }
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&t->depth, 0.0f);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(&t->depth, 0);
+    std::memset(t->data, 0, t->bytes);
+    return t;
+}
+
+SDL_GPUTexture* Gpu3D::create_cube_copy(const SDL_GPUTexture& cube) {
+    auto* t = new SDL_GPUTexture;
+    t->width = cube.width, t->height = cube.height, t->cube = true, t->bytes = cube.bytes;
+    t->data = alloc(t->bytes, 2048, t->pool, true);
+    if (!t->data || sceGxmTextureInitCube(&t->gxm, t->data, t->format, t->width, t->height, 0) < 0) {
+        release_texture(t);
+        return nullptr;
+    }
+    return t;
+}
+
+void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h, int face) {
     r2d_->end_scene();
     Device& d = device();
-    d.begin_scene(&target->surface);
+    d.begin_scene(face >= 0 && target->faces ? &target->faces[face] : &target->surface);
     SceGxmContext* ctx = d.context();
     const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
     sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f); // (clip z in [0, 1], as SDL_GPU's)

@@ -30,6 +30,7 @@ struct SDL_GPUTexture {
     // surface its 3D scenes draw with (none stored: its contents stay on the chip).
     gt3r::render::gxm::Surface surface{};
     SceGxmDepthStencilSurface depth{};
+    gt3r::render::gxm::Surface* faces = nullptr; // a cube target's six (Gpu3D::create_cube_target)
     gt3r::render::gxm::Pool* depth_pool = nullptr;
     void* depth_data = nullptr;
     uint64_t last_frame = 0; // the last frame whose draws used it (0: none)
@@ -98,6 +99,8 @@ public:
     void write_level(SDL_GPUTexture* t, unsigned level, unsigned face, const u32* rgba);
     // A sampled texture: its memory and format chosen by upload.
     SDL_GPUTexture* create_sampled(unsigned w, unsigned h);
+    // A sampled cube of `cube`'s size and layout, its memory its own (View3D's copy for Vita3K).
+    SDL_GPUTexture* create_cube_copy(const SDL_GPUTexture& cube);
     // `t`'s texels (width x height RGBA8) in the format they fit (P4, P8, else RGBA8; render/gxm/texture_pack.h), with
     // mip levels when `mipmaps` and its sides are powers of two: `levels` (1 .. n, the desktop's prepared ones) or made
     // here. The texture moves to new memory when its size changes, or when a frame in flight draws with it and `cycle`.
@@ -114,7 +117,10 @@ public:
     size_t pipeline_count() const { return pipelines_.size(); }
 
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
-    void begin_scene(SDL_GPUTexture* target, int w, int h);
+    // `face` >= 0: that face of a cube target.
+    void begin_scene(SDL_GPUTexture* target, int w, int h, int face = -1);
+    // A size x size cube whose faces 3D scenes draw into (swizzled surfaces over the cube's own memory).
+    SDL_GPUTexture* create_cube_target(unsigned size);
     void end_scene();
 
     // The frame a draw now belongs to (what last_frame records).
