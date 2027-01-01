@@ -1,0 +1,8 @@
+// Position, colour and texture coordinates through a matrix.
+void main(float3 position : POSITION, float2 texcoord : TEXCOORD0, float4 color : COLOR, uniform float4x4 transform,
+          out float4 out_position : POSITION, out float2 out_texcoord : TEXCOORD0, out float4 out_color : COLOR0)
+{
+    out_position = mul(float4(position, 1.0f), transform);
+    out_texcoord = texcoord;
+    out_color = color;
+}

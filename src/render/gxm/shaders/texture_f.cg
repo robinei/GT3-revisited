@@ -1,0 +1,5 @@
+// The texture, modulated by the interpolated colour (paletted textures are looked up by the sampler).
+float4 main(float2 texcoord : TEXCOORD0, float4 color : COLOR0, uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    return tex2D(tex, texcoord) * color;
+}
