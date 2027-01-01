@@ -37,7 +37,14 @@ const char* scenery_sort_word(ScenerySort s) {
     return s == ScenerySort::On ? "on" : s == ScenerySort::Off ? "off" : "auto";
 }
 
-bool scenery_sort_on(ScenerySort s, bool mobile) { return s == ScenerySort::Automatic ? mobile : s == ScenerySort::On; }
+bool scenery_sort_on(ScenerySort s, bool mobile) {
+#if defined(__vita__)
+    // The Vita's tile renderer, as the phones': the solid surfaces before the cut-out ones, so the cut-outs (whose pixels
+    // it must shade to know their depth) are only shaded where nothing solid hides them.
+    mobile = true;
+#endif
+    return s == ScenerySort::Automatic ? mobile : s == ScenerySort::On;
+}
 
 FrameRateTarget frame_rate_target_setting(const IniDocument& config, bool mobile) {
     if (const auto value = config.get("video", "frame_rate_target")) {
