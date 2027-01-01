@@ -928,6 +928,58 @@ SDL_GPUTexture* GpuContext::create_target(int w, int h) {
     return SDL_CreateGPUTexture(device_, &ti);
 }
 
+SDL_GPUBuffer* GpuContext::create_buffer(SDL_GPUBufferUsageFlags usage, u32 size) {
+    SDL_GPUBufferCreateInfo bi{};
+    bi.usage = usage;
+    bi.size = size;
+    return SDL_CreateGPUBuffer(device_, &bi);
+}
+
+void GpuContext::release_buffer(SDL_GPUBuffer* buffer) {
+    if (buffer) SDL_ReleaseGPUBuffer(device_, buffer);
+}
+
+// Each write goes through `staging` at a 16-byte aligned offset, into its buffer at `offset` (with cycling when asked for,
+// so that frames still drawing keep the old contents).
+bool GpuContext::write_buffers(const BufferWrite* uploads, int count, BufferStaging& staging) {
+    auto aligned = [](u32 v) { return (v + 15u) & ~15u; };
+    u32 total = 0;
+    for (int i = 0; i < count; ++i) total += aligned(uploads[i].size);
+    if (total == 0) return true;
+    if (!staging.buffer || staging.capacity < total) {
+        if (staging.buffer) SDL_ReleaseGPUTransferBuffer(device_, staging.buffer);
+        SDL_GPUTransferBufferCreateInfo ti{};
+        ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        ti.size = std::max(total, staging.capacity * 2);
+        staging.buffer = SDL_CreateGPUTransferBuffer(device_, &ti);
+        staging.capacity = staging.buffer ? ti.size : 0;
+        if (!staging.buffer) return false;
+    }
+    auto* p = static_cast<u8*>(SDL_MapGPUTransferBuffer(device_, staging.buffer, true));
+    if (!p) return false;
+    for (int i = 0, at = 0; i < count; at += int(aligned(uploads[i].size)), ++i)
+        std::memcpy(p + at, uploads[i].data, uploads[i].size);
+    SDL_UnmapGPUTransferBuffer(device_, staging.buffer);
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd) return false;
+    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+    for (int i = 0, at = 0; i < count; at += int(aligned(uploads[i].size)), ++i) {
+        if (!uploads[i].size) continue;
+        SDL_GPUTransferBufferLocation src{staging.buffer, u32(at)};
+        SDL_GPUBufferRegion dst{uploads[i].buffer, uploads[i].offset, uploads[i].size};
+        SDL_UploadToGPUBuffer(cp, &src, &dst, uploads[i].cycle);
+    }
+    SDL_EndGPUCopyPass(cp);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
+    note_gpu_submits(device_, 1); // (staging is the caller's own: no new transfer buffer)
+    return true;
+}
+
+void GpuContext::release_staging(BufferStaging& staging) {
+    if (staging.buffer) SDL_ReleaseGPUTransferBuffer(device_, staging.buffer);
+    staging = {};
+}
+
 SDL_GPUCommandBuffer* GpuContext::begin_batch() { return SDL_AcquireGPUCommandBuffer(device_); }
 
 void GpuContext::submit_batch(SDL_GPUCommandBuffer* batch) {

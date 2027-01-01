@@ -18,16 +18,14 @@ namespace {
 
 // Makes `buffer` hold at least `size` bytes, creating it or replacing it with one twice the size
 // (contents lost). True when it is now a new buffer.
-bool ensure_buffer(SDL_GPUDevice* device, SDL_GPUBufferUsageFlags usage, SDL_GPUBuffer*& buffer, u32& capacity,
-                   u32 size, bool& ok) {
+bool ensure_buffer(GpuContext& ctx, SDL_GPUBufferUsageFlags usage, SDL_GPUBuffer*& buffer, u32& capacity, u32 size,
+                   bool& ok) {
     ok = true;
     if (buffer && capacity >= size) return false;
-    if (buffer) SDL_ReleaseGPUBuffer(device, buffer);
-    SDL_GPUBufferCreateInfo bi{};
-    bi.usage = usage;
-    bi.size = std::max(size, capacity * 2);
-    buffer = SDL_CreateGPUBuffer(device, &bi);
-    capacity = buffer ? bi.size : 0;
+    if (buffer) ctx.release_buffer(buffer);
+    const u32 grown = std::max(size, capacity * 2);
+    buffer = ctx.create_buffer(usage, grown);
+    capacity = buffer ? grown : 0;
     ok = buffer != nullptr;
     return true;
 }
@@ -192,41 +190,7 @@ void GpuModel::upload(const std::vector<scene::Vertex>& vertices, const std::vec
     if (!up.submit()) LOG_WARN("Model upload failed: %s", SDL_GetError());
 }
 
-// Each upload goes through staging_ (grown when too small), at 16-byte aligned offsets, into its
-// buffer at `offset` (with cycling when requested so frames still drawing keep the old contents).
-bool GpuModel::stage(const Upload* uploads, int count) {
-    auto aligned = [](u32 v) { return (v + 15u) & ~15u; };
-    u32 total = 0;
-    for (int i = 0; i < count; ++i) total += aligned(uploads[i].size);
-    if (total == 0) return true;
-    if (!staging_ || staging_capacity_ < total) {
-        if (staging_) SDL_ReleaseGPUTransferBuffer(device_, staging_);
-        SDL_GPUTransferBufferCreateInfo ti{};
-        ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        ti.size = std::max(total, staging_capacity_ * 2);
-        staging_ = SDL_CreateGPUTransferBuffer(device_, &ti);
-        staging_capacity_ = staging_ ? ti.size : 0;
-        if (!staging_) return false;
-    }
-    auto* p = static_cast<u8*>(SDL_MapGPUTransferBuffer(device_, staging_, true));
-    if (!p) return false;
-    for (int i = 0, at = 0; i < count; at += int(aligned(uploads[i].size)), ++i)
-        std::memcpy(p + at, uploads[i].data, uploads[i].size);
-    SDL_UnmapGPUTransferBuffer(device_, staging_);
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
-    if (!cmd) return false;
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-    for (int i = 0, at = 0; i < count; at += int(aligned(uploads[i].size)), ++i) {
-        if (!uploads[i].size) continue;
-        SDL_GPUTransferBufferLocation src{staging_, u32(at)};
-        SDL_GPUBufferRegion dst{uploads[i].buffer, uploads[i].offset, uploads[i].size};
-        SDL_UploadToGPUBuffer(cp, &src, &dst, uploads[i].cycle);
-    }
-    SDL_EndGPUCopyPass(cp);
-    if (!SDL_SubmitGPUCommandBuffer(cmd)) return false;
-    note_gpu_submits(device_, 1); // staging_ is this model's own: no new transfer buffer
-    return true;
-}
+bool GpuModel::stage(const Upload* uploads, int count) { return ctx_->write_buffers(uploads, count, staging_); }
 
 bool GpuModel::update_vertices(const std::vector<scene::Vertex>& all) {
     if (!vertices_ || all.size() != vertex_count_) return false;
@@ -386,9 +350,9 @@ bool GpuModel::upload_geometry(const std::vector<scene::Vertex>& verts, const st
     const u32 isize = u32(indices.size() * sizeof(u32));
     if (vsize == 0 || isize == 0) return true; // (nothing drawn)
     bool vok = true, iok = true;
-    ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_VERTEX, vertices_, vertex_capacity_, vsize, vok);
+    ensure_buffer(*ctx_, SDL_GPU_BUFFERUSAGE_VERTEX, vertices_, vertex_capacity_, vsize, vok);
     // The index buffer only when its contents change (the animated nodes' usually don't).
-    if (ensure_buffer(device_, SDL_GPU_BUFFERUSAGE_INDEX, indices_, index_capacity_, isize, iok))
+    if (ensure_buffer(*ctx_, SDL_GPU_BUFFERUSAGE_INDEX, indices_, index_capacity_, isize, iok))
         uploaded_indices_.clear();
     Upload uploads[2] = {{vertices_, verts.data(), vsize}, {indices_, indices.data(), isize}};
     const bool same_indices = indices == uploaded_indices_;
@@ -409,9 +373,9 @@ bool GpuModel::rt_blas_pending() const {
 
 GpuModel::~GpuModel() {
     flush(); // (the textures it has made may be shared already)
-    if (staging_) SDL_ReleaseGPUTransferBuffer(device_, staging_);
-    if (vertices_) SDL_ReleaseGPUBuffer(device_, vertices_);
-    if (indices_) SDL_ReleaseGPUBuffer(device_, indices_);
+    ctx_->release_staging(staging_);
+    ctx_->release_buffer(vertices_);
+    ctx_->release_buffer(indices_);
     for (TextureInfo& t : textures_) ctx_->release_texture(t.texture);
 }
 

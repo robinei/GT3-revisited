@@ -246,6 +246,21 @@ struct PreparedTexture {
 PreparedTexture prepare_texture(BlockFormat compressed, u32 width, u32 height, const u32* rgba, const std::array<u64, 2>& hash,
                                 bool compress, u8 coverage_ref = 0);
 
+// A write into a GPU buffer (GpuContext::write_buffers): `size` bytes of `data` at `offset`. `cycle`: frames still drawing
+// keep what the buffer held (the write goes to a new one when they use it).
+struct BufferWrite {
+    SDL_GPUBuffer* buffer;
+    const void* data;
+    u32 size;
+    u32 offset = 0;
+    bool cycle = true;
+};
+// Where write_buffers stages its copies: the caller's, kept from one write to the next (GpuContext::release_staging).
+struct BufferStaging {
+    SDL_GPUTransferBuffer* buffer = nullptr;
+    u32 capacity = 0;
+};
+
 class GpuContext {
 public:
     // Creates the device, claims the window and creates the 2D renderer on it.
@@ -398,6 +413,12 @@ public:
     // A colour target of w x h (kColorFormat, one level, one sample) the 2D renderer can draw (wrap_texture); null when it
     // could not be made. Released with release_texture.
     SDL_GPUTexture* create_target(int w, int h);
+    // A buffer of `size` bytes for `usage` (vertices or indices); null when it could not be made.
+    SDL_GPUBuffer* create_buffer(SDL_GPUBufferUsageFlags usage, u32 size);
+    void release_buffer(SDL_GPUBuffer* buffer);
+    // The writes, in order, sent to the GPU at once through `staging` (grown when too small).
+    bool write_buffers(const BufferWrite* writes, int count, BufferStaging& staging);
+    void release_staging(BufferStaging& staging);
     // Work recorded together and sent at once (View3D::draw_to's and blur_to's batch_cmd); null when none could be had.
     SDL_GPUCommandBuffer* begin_batch();
     void submit_batch(SDL_GPUCommandBuffer* batch);

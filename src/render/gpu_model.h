@@ -239,13 +239,7 @@ private:
                 const std::vector<scene::Texture>& textures);
 
     // One write into a GPU buffer for stage().
-    struct Upload {
-        SDL_GPUBuffer* buffer;
-        const void* data;
-        u32 size;
-        u32 offset = 0;
-        bool cycle = true;
-    };
+    using Upload = BufferWrite;
     // Copies the uploads into their buffers through staging_ in one command buffer.
     bool stage(const Upload* uploads, int count);
     // While the scene stands still (GpuContext::scene_still): true when the update writes what the last one wrote, so
@@ -289,8 +283,7 @@ private:
     // The updates' transfer buffer, kept between them (mapped with cycling: one an upload still
     // reads is set aside, so after a few frames none is created). A new one per update allocated
     // device memory every frame, ~7% of a Hiby R4's frame on Trial Mountain.
-    SDL_GPUTransferBuffer* staging_ = nullptr;
-    u32 staging_capacity_ = 0;
+    BufferStaging staging_;
     std::vector<u32> uploaded_indices_; // update_geometry: the index buffer's contents
     std::optional<std::array<u64, 2>> updated_; // same_update: the vertices and indices last written, scene still
     bool keep_ = false;
