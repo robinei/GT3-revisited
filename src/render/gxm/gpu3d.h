@@ -201,7 +201,8 @@ private:
     static constexpr int kVertexPrograms = 12;
     // The fragment programs' numbers in the counts: FragmentStage's, then model_frag_env_cube and the intent ones.
     enum : int { kFragEnvCube = 17, kIntentOpaque, kIntentOpaqueUvr, kIntentTest, kIntentTestUvr, kIntentFade, kIntentFadeUvr,
-                 kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kIntentMask, kIntentMaskUvr, kIntentWheel, kFragmentPrograms };
+                 kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kIntentMask, kIntentMaskUvr, kIntentWheel,
+                 kIntentTestKeep, kIntentTestUvrKeep, kIntentFadeKeep, kIntentFadeUvrKeep, kFragmentPrograms };
     SceGxmShaderPatcherId intent_fragment_ids_[kFragmentPrograms] = {}; // (kIntentOpaque and after)
     bool intent_ = false, trilinear_ = true;
     SceneKind scene_kind_ = kOtherTarget;

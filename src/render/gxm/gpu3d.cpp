@@ -29,6 +29,10 @@
 #include "render/gxm/shaders/generated/model_frag_i_test_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_test_uvr_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_wheel_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_fade_keep_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_fade_uvr_keep_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_test_keep_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_test_uvr_keep_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
@@ -166,7 +170,8 @@ namespace {
 const char* const kFragmentNames[] = {
         "model", "plain", "opaque", "fast", "fast_opaque", "fast_uvr", "fast_uvr_opaque", "post", "env", "copy", "resample", "half", "fx",
         "filter", "no_color", "alpha_fill", "alpha_zero", "env_cube", "i_opaque", "i_opaque_uvr", "i_test", "i_test_uvr", "i_fade",
-        "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere", "i_mask", "i_mask_uvr", "i_wheel"};
+        "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere", "i_mask", "i_mask_uvr", "i_wheel",
+        "i_test_keep", "i_test_uvr_keep", "i_fade_keep", "i_fade_uvr_keep"};
 } // namespace
 
 bool Gpu3D::create(Renderer2D* r2d) {
@@ -227,6 +232,10 @@ bool Gpu3D::create(Renderer2D* r2d) {
         intent_fragment_ids_[kIntentMask] = d.register_program(shaders::model_frag_i_mask_gxp);
         intent_fragment_ids_[kIntentMaskUvr] = d.register_program(shaders::model_frag_i_mask_uvr_gxp);
         intent_fragment_ids_[kIntentWheel] = d.register_program(shaders::model_frag_i_wheel_gxp);
+        intent_fragment_ids_[kIntentTestKeep] = d.register_program(shaders::model_frag_i_test_keep_gxp);
+        intent_fragment_ids_[kIntentTestUvrKeep] = d.register_program(shaders::model_frag_i_test_uvr_keep_gxp);
+        intent_fragment_ids_[kIntentFadeKeep] = d.register_program(shaders::model_frag_i_fade_keep_gxp);
+        intent_fragment_ids_[kIntentFadeUvrKeep] = d.register_program(shaders::model_frag_i_fade_uvr_keep_gxp);
         for (int s = kIntentVertex; s < kVertexPrograms; ++s) intent_ = intent_ && vertex_ids_[s];
         for (int s = kIntentOpaque; s < kFragmentPrograms; ++s) intent_ = intent_ && intent_fragment_ids_[s];
         if (!intent_) LOG_WARN("gxm 3D: the intent shaders did not register: the exact ones draw");
@@ -382,6 +391,34 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
         default: break;
         }
         if (ifs < 0) ivs = -1, lean = st.vertex == VertexStage::Fast;
+        // A pass that discards (the alpha test, the far plane, DrawItem::fade) whose pipeline leaves a pixel as it was
+        // when the source is nothing: its blend adds the source to the destination kept whole (with a source of 0,
+        // one minus its alpha or colour is the whole too), and no depth or stencil is written. Its programs blend the
+        // failing pixels at no weight in place of the discard, the same picture: a discard takes the pixel out of the
+        // GPU's deferred shading, a blend does not. A course's tyre marks and lines over its road are such passes
+        // (scene::kAlphaBlend | kAlphaTest | kNoDepthWrite), and GS AFAIL RGB_ONLY's failing half.
+        // GT3R_GXM_KEEP=0 (through args.txt's --env): the discard, to compare.
+        auto whole = [](SDL_GPUBlendFactor f) {
+            return f == SDL_GPU_BLENDFACTOR_ONE || f == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA || f == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+        };
+        const SDL_GPUColorTargetBlendState& sb = st.blend;
+        const bool alpha_written = !sb.enable_color_write_mask || (sb.color_write_mask & SDL_GPU_COLORCOMPONENT_A);
+        const SDL_GPUStencilOpState& so = st.depth_stencil.front_stencil_state;
+        const bool stencil_kept = !st.depth_stencil.enable_stencil_test ||
+                                  (so.fail_op == SDL_GPU_STENCILOP_KEEP && so.depth_fail_op == SDL_GPU_STENCILOP_KEEP && so.pass_op == SDL_GPU_STENCILOP_KEEP);
+        static const bool keep_on = [] {
+            const char* e = std::getenv("GT3R_GXM_KEEP");
+            return !(e && *e == '0');
+        }();
+        if (keep_on && sb.enable_blend && sb.color_blend_op == SDL_GPU_BLENDOP_ADD && whole(sb.dst_color_blendfactor) &&
+            (!alpha_written || (sb.alpha_blend_op == SDL_GPU_BLENDOP_ADD && whole(sb.dst_alpha_blendfactor))) &&
+            !st.depth_stencil.enable_depth_write && stencil_kept) {
+            auto kept = [](int f) {
+                return f == kIntentTest ? int(kIntentTestKeep) : f == kIntentTestUvr ? int(kIntentTestUvrKeep)
+                       : f == kIntentFade ? int(kIntentFadeKeep) : f == kIntentFadeUvr ? int(kIntentFadeUvrKeep) : f;
+            };
+            ifs = kept(ifs), ifs_region = kept(ifs_region);
+        }
     }
     const int vslot = ivs >= 0 ? ivs : int(st.vertex);
     const SceGxmShaderPatcherId vid = vertex_ids_[vslot];

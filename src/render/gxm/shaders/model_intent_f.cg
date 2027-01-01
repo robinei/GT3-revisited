@@ -7,6 +7,9 @@
 //   model_frag_i_fade (FADE): model_frag_plain, with DrawItem::fade as well;
 //   model_frag_i_opaque_uvr, _test_uvr, _fade_uvr (with UVR): the same with a texture region (model_frag_fast_uvr and its
 //   kin; the Plain and Opaque stages' draws that have one, which the pass encoder picks by the draw's uniforms);
+//   model_frag_i_test_keep, _test_uvr_keep, _fade_keep, _fade_uvr_keep (with KEEP): those four for a blended pass
+//   that writes no depth (a course's tyre marks and painted lines over its road): no pixel discarded, which costs the
+//   Vita's GPU far more than a blend; the failing ones are blended at no weight;
 //   model_frag_i_filter (FILTER): model_frag_filter, the wet road's blur and composite;
 //   model_frag_i_mask, _mask_uvr (FADE MASK): model_frag's draws that write no colour (a depth-only pass with an alpha
 //   test; the second draw of a frame alpha pass, which sets the stencil's full bit where the alpha is full): the tests
@@ -108,7 +111,14 @@ half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEX
     // DrawItem::fade: the share of the pixels drawn, picked by a noise of the pixel.
     test = min(test, (half)(frac(52.9829189 * frac(dot(frag_coord.xy, float2(0.06711056, 0.00583715)))) * u.test.z + u.test.w));
 #endif
+#ifdef KEEP
+    // No pixel is dropped: one that fails is blended with a weight of nothing (its colour and alpha times 0), which
+    // leaves what is there where the pipeline writes no depth or stencil and its blend adds the source to the
+    // destination kept whole (Gpu3D::make_pipeline picks these programs for such pipelines alone).
+    half keep = test >= 0.0 ? 1.0 : 0.0;
+#else
     clip(test);
+#endif
 #endif
 #ifdef MASK
     return half4(0.0, 0.0, 0.0, 0.0); // (the pipeline writes no colour)
@@ -116,7 +126,11 @@ half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEX
     half3 f = u.fog.rgb;
     half3 c = saturate(t.rgb * v_color.rgb);
     c = f + (c - f) * (half)(v_fog.x * u.fog.w + u.offs.z);
+#ifdef KEEP
+    return half4(c * (half3)u.scale.rgb - (half)u.offs.x, a * (half)u.scale.w + (half)u.offs.y) * keep;
+#else
     return half4(c * (half3)u.scale.rgb - (half)u.offs.x, a * (half)u.scale.w + (half)u.offs.y);
+#endif
 #endif
 }
 
