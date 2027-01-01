@@ -672,6 +672,10 @@ void InputManager::handle_event(const SDL_Event& e) {
         remove_device(e.jdevice.which);
         assign_devices();
         break;
+    case SDL_EVENT_GAMEPAD_REMAPPED:
+        for (Device& d : devices_)
+            if (d.id == e.gdevice.which) d.mapping_read = false;
+        break;
     case SDL_EVENT_KEY_DOWN:
         if (size_t(e.key.scancode) < size_t(SDL_SCANCODE_COUNT)) {
             if (key_latch_.empty()) key_latch_.assign(SDL_SCANCODE_COUNT, false);
@@ -885,18 +889,23 @@ std::optional<float> InputManager::read_source(const Player& p, const Device* de
 void InputManager::snapshot_pads() {
     static_assert(SDL_GAMEPAD_BUTTON_COUNT <= 32 && SDL_GAMEPAD_AXIS_COUNT <= 32);
     for (Device& d : devices_) {
-        d.has_buttons = d.buttons = d.has_axes = 0;
-        if (!d.gamepad) continue;
+        d.buttons = 0;
+        if (!d.gamepad) {
+            d.has_buttons = d.has_axes = 0;
+            continue;
+        }
+        if (!d.mapping_read) { // (what the mapping has changes only when it is remapped)
+            d.has_buttons = d.has_axes = 0;
+            for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+                if (SDL_GamepadHasButton(d.gamepad, SDL_GamepadButton(b))) d.has_buttons |= 1u << b;
+            for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+                if (SDL_GamepadHasAxis(d.gamepad, SDL_GamepadAxis(a))) d.has_axes |= 1u << a;
+            d.mapping_read = true;
+        }
         for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
-            if (SDL_GamepadHasButton(d.gamepad, SDL_GamepadButton(b))) {
-                d.has_buttons |= 1u << b;
-                if (SDL_GetGamepadButton(d.gamepad, SDL_GamepadButton(b))) d.buttons |= 1u << b;
-            }
+            if ((d.has_buttons >> b & 1) && SDL_GetGamepadButton(d.gamepad, SDL_GamepadButton(b))) d.buttons |= 1u << b;
         for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
-            if (SDL_GamepadHasAxis(d.gamepad, SDL_GamepadAxis(a))) {
-                d.has_axes |= 1u << a;
-                d.axes[size_t(a)] = SDL_GetGamepadAxis(d.gamepad, SDL_GamepadAxis(a));
-            }
+            d.axes[size_t(a)] = (d.has_axes >> a & 1) ? SDL_GetGamepadAxis(d.gamepad, SDL_GamepadAxis(a)) : Sint16(0);
     }
 }
 

@@ -365,6 +365,7 @@ private:
         // reading its own took SDL's joystick lock and object check every time (5 ms a frame on a PlayStation Vita).
         u32 has_buttons = 0, buttons = 0; // bit per SDL_GamepadButton
         u32 has_axes = 0;                 // bit per SDL_GamepadAxis
+        bool mapping_read = false;        // has_buttons and has_axes are its mapping's (again after SDL_EVENT_GAMEPAD_REMAPPED)
         std::array<Sint16, SDL_GAMEPAD_AXIS_COUNT> axes{};
     };
     struct Player {
