@@ -301,6 +301,9 @@ public:
     // The last input pressed was a keyboard key (false after a controller's button, d-pad or
     // stick): the button prompts show keys while the player uses the keyboard.
     bool last_input_was_key() const { return last_input_key_; }
+    // Another number whenever a player's bindings, device or device kind, or a gamepad's mapping, may have changed: what was
+    // worked out from them (the button prompts) stands while it stays.
+    u32 bindings_serial() const { return bindings_serial_; }
 
     // Ours: the player's chords for actions beyond the pad's buttons (bindings.h PadAction),
     // saved in [playerN.actions]. Pressed: the chord went down in the last update() (once per
@@ -476,6 +479,7 @@ private:
 
     bool capturing_ = false;
     bool last_input_key_ = false; // last_input_was_key
+    u32 bindings_serial_ = 0;     // bindings_serial
     bool chord_capture_ = false; // capturing_ is on for a chord (begin_chord_capture)
     std::vector<InputSource> chord_inputs_;
     std::optional<Chord> captured_chord_;

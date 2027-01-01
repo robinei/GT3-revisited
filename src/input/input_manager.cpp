@@ -223,6 +223,7 @@ bool InputManager::is_race_custom(int player) const {
 }
 
 void InputManager::refresh(Player& p) {
+    ++bindings_serial_;
     p.menu = p.bindings.combined(p.kind, false);
     if (&p == &players_[0]) {
         // Settings and menu rescue add default keys to player 1's pad. A key already
@@ -675,6 +676,7 @@ void InputManager::handle_event(const SDL_Event& e) {
     case SDL_EVENT_GAMEPAD_REMAPPED:
         for (Device& d : devices_)
             if (d.id == e.gdevice.which) d.mapping_read = false;
+        ++bindings_serial_; // (the buttons' labels may be others)
         break;
     case SDL_EVENT_KEY_DOWN:
         if (size_t(e.key.scancode) < size_t(SDL_SCANCODE_COUNT)) {
@@ -914,6 +916,7 @@ void InputManager::note_moved_axes() {
     for (Device& d : devices_) {
         const int n = std::min(SDL_GetNumJoystickAxes(d.joystick), 32);
         for (int a = 0; a < n; ++a) {
+            if (d.moved_axes >> a & 1) continue; // (noted for good: two calls into SDL a frame saved for each)
             Sint16 rest = 0; // stays 0 until the axis first reports
             SDL_GetJoystickAxisInitialState(d.joystick, sdl_axis(d, a), &rest);
             if (std::abs(int(SDL_GetJoystickAxis(d.joystick, sdl_axis(d, a))) - rest) > kMoved) d.moved_axes |= 1u << a;

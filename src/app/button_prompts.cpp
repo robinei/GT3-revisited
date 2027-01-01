@@ -177,6 +177,18 @@ PromptTable button_prompts(const InputManager& in, bool touch_controls, bool tou
     else if (key) mode = Mode::Keys;
     else if (in.kind(0) != DeviceKind::Keyboard) mode = Mode::Pad;
     SDL_Gamepad* pad = mode == Mode::Pad ? in.gamepad(0) : nullptr;
+    // The table is asked for every frame and changes when the bindings or the device do: the last one stands while
+    // nothing it is made from has changed (InputManager::bindings_serial). Not the keyboard's, whose keys' names are the
+    // keyboard layout's, which can change by itself.
+    struct Kept {
+        const InputManager* in = nullptr;
+        u32 serial = 0;
+        Mode mode = Mode::Keys;
+        SDL_Gamepad* pad = nullptr;
+        PromptTable table;
+    };
+    static Kept kept;
+    if (mode != Mode::Keys && kept.in == &in && kept.serial == in.bindings_serial() && kept.mode == mode && kept.pad == pad) return kept.table;
     const SDL_GamepadType type = pad ? SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN;
     const PadFamily family = pad ? pad_family(type) : PadFamily::PlayStation;
     const Profile& menu = in.bindings(0, false, mode == Mode::Keys ? BindingSet::Keyboard : BindingSet::Controller);
@@ -255,6 +267,8 @@ PromptTable button_prompts(const InputManager& in, bool touch_controls, bool tou
     };
     t.text[size_t(Prompt::LStick)] = stick(PadAxis::LX, PadAxis::LY, pf::kLeftStick);
     t.text[size_t(Prompt::RStick)] = stick(PadAxis::RX, PadAxis::RY, pf::kRightStick);
+    if (mode != Mode::Keys) kept = {&in, in.bindings_serial(), mode, pad, t};
+    else kept.in = nullptr;
     return t;
 }
 
