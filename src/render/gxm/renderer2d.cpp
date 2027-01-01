@@ -207,6 +207,7 @@ Texture2D* Renderer2D::create_texture(SDL_PixelFormat format, SDL_TextureAccess 
         t->bytes = size_t(t->stride) * unsigned(h);
     }
     if (!storage(t, false)) return nullptr;
+    ++device_.timing().textures_made, device_.timing().texture_bytes += t->bytes;
     if (yuv) { // black
         std::memset(t->data, 16, size_t(t->stride) * unsigned(h));
         std::memset(t->data + size_t(t->stride) * unsigned(h), 128, t->bytes - size_t(t->stride) * unsigned(h));
@@ -311,6 +312,7 @@ bool Renderer2D::update_texture(Texture2D* t, const SDL_Rect* rect, const void* 
     }
     prepare_update(t, r.w == t->pub.w && r.h == t->pub.h);
     const size_t row = size_t(r.w) * 4;
+    device_.timing().texture_bytes += row * unsigned(r.h);
     const auto* src = static_cast<const uint8_t*>(pixels);
     uint8_t* dst = t->data + size_t(r.y) * t->stride + size_t(r.x) * 4;
     if (row == size_t(pitch) && row == t->stride) {
@@ -408,6 +410,7 @@ void Renderer2D::flush() {
     SceGxmContext* ctx = device_.context();
     sceGxmSetVertexStream(ctx, 0, vertices_ + vertex_start_);
     sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices_ + index_start_, index_end_ - index_start_);
+    ++device_.timing().draws_2d, device_.timing().vertices_2d += vertex_end_ - vertex_start_;
     vertex_start_ = vertex_end_;
     index_start_ = index_end_;
 }

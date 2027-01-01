@@ -125,7 +125,10 @@ public:
         size_t ring_peak = 0;
         uint32_t ring_full = 0;
         uint64_t start_us = 0;
+        // The 2D renderer's (Renderer2D): its draws and vertices, textures made and the bytes written into textures.
+        uint64_t draws_2d = 0, vertices_2d = 0, textures_made = 0, texture_bytes = 0;
     };
+    Timing& timing() { return timing_; }
 
 private:
     void log_timing(uint64_t now_us);

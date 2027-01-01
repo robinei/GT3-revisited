@@ -383,12 +383,13 @@ void Device::log_timing(uint64_t now) {
     for (int i = 0; i < 4; ++i) v[i] = flip_stats.vblanks[i].exchange(0, std::memory_order_relaxed);
     LOG_INFO("GPU: %llu frames in %.1f s; waits ms a frame: fence %.2f, begin scene %.2f, queue %.2f (over 1 ms in %u), finish %.2f (%u "
              "calls); submit to flip %.1f ms mean, %.1f max; flips at 1/2/3/4+ vblanks %u/%u/%u/%u; scenes %.1f a frame, %u at most; "
-             "frame ring peak %zu of %zu KiB%s",
+             "frame ring peak %zu of %zu KiB%s; 2D a frame: %.0f draws, %.0f vertices, %.2f textures made, %.0f KiB written",
              static_cast<unsigned long long>(t.frames), double(now - t.start_us) / 1e6, double(t.fence_us) / 1e3 / n,
              double(t.begin_us) / 1e3 / n, double(t.queue_us) / 1e3 / n, t.queue_blocked, double(t.finish_us) / 1e3 / n, t.finishes,
              flips ? double(flip_us) / 1e3 / double(flips) : 0.0, double(flip_max) / 1e3, v[0], v[1], v[2], v[3], double(t.scenes) / n,
              t.scenes_max, t.ring_peak / 1024, options_.frame_ring / 1024,
-             t.ring_full ? (", " + std::to_string(t.ring_full) + " allocations refused").c_str() : "");
+             t.ring_full ? (", " + std::to_string(t.ring_full) + " allocations refused").c_str() : "", double(t.draws_2d) / n,
+             double(t.vertices_2d) / n, double(t.textures_made) / n, double(t.texture_bytes) / 1024.0 / n);
     timing_ = {};
     timing_.start_us = now;
 }
