@@ -7,6 +7,10 @@ add_compile_definitions(_GNU_SOURCE)
 # vitasdk's GCC limits.h defines LLONG_MAX only for C99 C, not C++, and luaconf.h takes a missing LLONG_MAX for a compiler
 # without long long. libstdc++'s <climits> defines it.
 string(APPEND CMAKE_CXX_FLAGS " -include climits")
+# sqrt and the like as single instructions: with errno kept, GCC follows each vsqrt with a check and a library call for
+# negative arguments. Nothing reads errno after maths. (vitasdk's GCC already targets the Cortex-A9 with NEON.)
+string(APPEND CMAKE_C_FLAGS " -fno-math-errno")
+string(APPEND CMAKE_CXX_FLAGS " -fno-math-errno")
 
 # A Vita executable takes no GOT-relative relocations (vita-elf-create: "Invalid relocation type 25"), and libraries ask for
 # position-independent code for Android's shared library (rcheevos, Lua, zstd, miniz): no PIC flag for any target.
