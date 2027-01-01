@@ -1,4 +1,5 @@
 #include "render/view3d.h"
+#include "render/pass_encoder.h"
 #include "render/view3d_internal.h"
 
 #include <algorithm>
@@ -14,6 +15,7 @@ using namespace view3d_internal;
 void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Mat4& view, const Mat4& proj,
                     const Vec3& eye, const std::vector<DrawItem>& items, const DrawOptions& opt, Items which,
                     const std::vector<PrePlaced>* preplaced) {
+    PassEncoder enc(cmd, pass);
     const Mat4 view_proj = proj * view;
     // Wireframe lines are pulled slightly towards the camera (to a larger depth) to avoid z-fighting.
     Mat4 line_proj = proj;
@@ -176,7 +178,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     } pending;
     auto flush = [&] {
         if (pending.count == 0) return;
-        SDL_DrawGPUIndexedPrimitives(pass, pending.count, pending.instances, pending.first, pending.vertex_offset, 0);
+        enc.draw(pending.count, pending.instances, pending.first, pending.vertex_offset);
         ++stats_.draw_calls;
         pending.count = 0;
     };
@@ -201,13 +203,13 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         if (has_bound_key && packed == bound_key_packed) return true; // (bound, its stencil reference set)
         SDL_GPUGraphicsPipeline* p = get_pipeline(key);
         if (!p) return false; // (not drawn; what is bound stays, under its own key)
-        if (p != bound) flush(), SDL_BindGPUGraphicsPipeline(pass, p);
+        if (p != bound) flush(), enc.bind_pipeline(p);
         bound = p;
         bound_key_packed = packed;
         has_bound_key = true;
         const u8 ref = key.stencil == 4 ? 2 : key.stencil == 5 ? 0 : !key.cover ? 1 : key.stencil == 2 || key.stencil == 3 ? 3 : 2;
         if (ctx_.stencil() && (key.stencil || key.cover) && ref != stencil_ref)
-            flush(), SDL_SetGPUStencilReference(pass, ref), stencil_ref = ref;
+            flush(), enc.set_stencil_reference(ref), stencil_ref = ref;
         covered = covered || key.cover;
         return true;
     };
@@ -219,14 +221,14 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             same = sbs[i].texture == bound_sbs[i].texture && sbs[i].sampler == bound_sbs[i].sampler;
         if (same) return;
         flush();
-        SDL_BindGPUFragmentSamplers(pass, 0, sbs, 3);
+        enc.bind_samplers(sbs, 3);
         std::copy(std::begin(sbs), std::end(sbs), bound_sbs);
         sbs_bound_count = 3;
     };
     auto bind_sampler0 = [&](const SDL_GPUTextureSamplerBinding& sb) {
         if (sbs_bound_count == 1 && sb.texture == bound_sbs[0].texture && sb.sampler == bound_sbs[0].sampler) return;
         flush();
-        SDL_BindGPUFragmentSamplers(pass, 0, &sb, 1);
+        enc.bind_samplers(&sb, 1);
         bound_sbs[0] = sb;
         sbs_bound_count = 1;
     };
@@ -235,7 +237,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     auto push_lighting = [&](const VertexLighting& vl) {
         if (vl_pushed && std::memcmp(&vl, &pushed_vl, sizeof(vl)) == 0) return;
         flush();
-        SDL_PushGPUVertexUniformData(cmd, 1, &vl, sizeof(vl));
+        enc.push_vertex_uniforms(1, &vl, sizeof(vl));
         pushed_vl = vl, vl_pushed = true;
     };
     FragmentUniforms pushed_fu{};
@@ -244,7 +246,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     auto push_fragment = [&](const FragmentUniforms& u) {
         if (fu_kind == 3 && std::memcmp(&u, &pushed_fu, sizeof(u)) == 0) return;
         flush();
-        SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof(u));
+        enc.push_fragment_uniforms(0, &u, sizeof(u));
         pushed_fu = u, fu_kind = 3;
     };
     auto push_fast_fragment = [&](const FastFragmentUniforms& u, bool with_uvr) {
@@ -252,7 +254,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const size_t sz = with_uvr ? 80 : 48;
         if (fu_kind == kind && std::memcmp(&u, &pushed_ffu, sz) == 0) return;
         flush();
-        SDL_PushGPUFragmentUniformData(cmd, 0, &u, u32(sz));
+        enc.push_fragment_uniforms(0, &u, u32(sz));
         std::memcpy(&pushed_ffu, &u, sz);
         fu_kind = kind;
     };
@@ -270,10 +272,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const GpuModel* model = v.item->model;
         if (model != bound_model) {
             flush();
-            SDL_GPUBufferBinding vb{model->vertex_buffer(), 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-            SDL_GPUBufferBinding ib{model->index_buffer(), 0};
-            SDL_BindGPUIndexBuffer(pass, &ib, model->index_element_size());
+            enc.bind_buffers(model->vertex_buffer(), model->index_buffer(), model->index_element_size());
             bound_model = model;
         }
         if (pushed == &v && pushed_lines == lines) return;
@@ -313,7 +312,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         vu.far_clip[0] = far_c; // (GT3's far plane)
         if (!vu_pushed || std::memcmp(&vu, &pushed_vu, sizeof(vu)) != 0) {
             flush();
-            SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof(vu));
+            enc.push_vertex_uniforms(0, &vu, sizeof(vu));
             pushed_vu = vu, vu_pushed = true;
         }
         vu_last_id = is_id && !lines && v.copies == 0;
@@ -602,12 +601,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             clip_key.env_refl = false;
             if (!bind(clip_key)) return;
             flush();
-            SDL_GPUBufferBinding vb{clip_.vb, 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-            SDL_GPUBufferBinding ib{clip_.ib, 0};
-            SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            enc.bind_buffers(clip_.vb, clip_.ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
             bound_model = nullptr; // the next mesh binds its own buffers again
-            SDL_DrawGPUIndexedPrimitives(pass, it->second.count, 1, it->second.first, 0, 0);
+            enc.draw(it->second.count, 1, it->second.first, 0);
             ++stats_.draw_calls;
         };
         // Zero-sampler, zero-UBO fast path (no_color_frag / alpha_zero_frag): skips all uniform/sampler work.
@@ -928,20 +924,18 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // The quad over the viewport with the pipeline bound (alpha_quad, reset_depth).
     auto draw_quad = [&] {
         flush();
-        SDL_GPUBufferBinding vb{quad_vb_, 0}, ib{quad_ib_, 0};
-        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);
-        SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        enc.bind_buffers(quad_vb_, quad_ib_, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         bound_model = nullptr; // the next mesh binds its own buffers again
         VertexUniforms vu{};
         const Mat4 id;
         std::copy(id.m.begin(), id.m.end(), vu.mvp);
         std::copy(id.m.begin(), id.m.end(), vu.model);
         std::copy(id.m.begin(), id.m.end(), vu.normal_mat);
-        SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof(vu));
+        enc.push_vertex_uniforms(0, &vu, sizeof(vu));
         pushed = nullptr; // (the next mesh pushes its own)
         vu_pushed = false;
         vu_last_id = false;
-        SDL_DrawGPUIndexedPrimitives(pass, 6, 1, 0, 0, 0);
+        enc.draw(6, 1, 0, 0);
         ++stats_.draw_calls;
     };
     // The alpha 1 (or 0 when `zero`, for transmission pictures) over the viewport, the colour untouched, with
@@ -1229,7 +1223,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             fu.wheel_blur[2] = 0; // (no fade)
             push_fragment(fu);
             const s32 voff = v.item->model->draw_vertex_offset(*v.mesh);
-            SDL_DrawGPUIndexedPrimitives(pass, v.mesh->line_count, 1, v.mesh->index_offset + v.mesh->line_first, voff, 0);
+            enc.draw(v.mesh->line_count, 1, v.mesh->index_offset + v.mesh->line_first, voff);
             ++stats_.draw_calls;
         }
 }
