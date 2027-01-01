@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace gt3r::render::gxm {
@@ -163,6 +164,9 @@ private:
                      SceGxmMemoryAttribFlags attribs = SCE_GXM_MEMORY_ATTRIB_RW, unsigned* usse_offset = nullptr);
     void free_block(Block& b);
 };
+
+// The pools' use of the device made last (for the memory report, platform/memory_usage.cpp); empty when there is none.
+std::string pools_usage();
 
 } // namespace gt3r::render::gxm
 

@@ -21,6 +21,8 @@
 #elif defined(__vita__)
 #include <malloc.h>
 #include <psp2/kernel/sysmem.h>
+
+#include "render/gxm/gxm_device.h"
 #elif defined(__linux__)
 #include <unistd.h>
 #if !defined(__ANDROID__)
@@ -161,6 +163,7 @@ std::string usage() {
     if (sceKernelGetFreeMemorySize(&free_info) >= 0)
         text += ", free " + mib(std::uint64_t(std::max(free_info.size_user, 0))) + " main and " +
                 mib(std::uint64_t(std::max(free_info.size_cdram, 0))) + " video";
+    gpu = render::gxm::pools_usage();
 #elif defined(__linux__)
     if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];

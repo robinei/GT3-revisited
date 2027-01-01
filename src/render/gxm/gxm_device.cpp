@@ -138,6 +138,18 @@ void Device::free_block(Block& b) {
     b = Block{};
 }
 
+namespace {
+const Device* g_live = nullptr;
+} // namespace
+
+std::string pools_usage() {
+    if (!g_live) return {};
+    const Pool& c = const_cast<Device*>(g_live)->cdram();
+    const Pool& m = const_cast<Device*>(g_live)->main_memory();
+    return std::to_string(c.in_use() >> 20) + " of " + std::to_string(c.size() >> 20) + " MiB video, " + std::to_string(m.in_use() >> 20) + " of " +
+           std::to_string(m.size() >> 20) + " MiB main";
+}
+
 bool Device::create(const DeviceOptions& options) {
     options_ = options;
     const unsigned w = options.width, h = options.height;
@@ -240,10 +252,12 @@ bool Device::create(const DeviceOptions& options) {
 
     LOG_INFO("gxm: %ux%u%s, %u display buffers, pools %zu MiB video + %zu MiB main, %zu KiB a frame", w, h, options.msaa4x ? " 4x MSAA" : "",
              kDisplayBuffers, cdram_.size() >> 20, main_.size() >> 20, options.frame_ring >> 10);
+    g_live = this;
     return true;
 }
 
 void Device::destroy() {
+    if (g_live == this) g_live = nullptr;
     if (context_) {
         sceGxmDisplayQueueFinish();
         sceGxmFinish(context_);
