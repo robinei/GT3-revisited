@@ -7,6 +7,7 @@
 #include "render/view3d.h"
 
 #include "base/log.h"
+#include "render/guard_band.h"
 #include "render/gxm/gpu3d.h"
 #include "render/screen_batch.h"
 #include "render/gxm/renderer2d.h"
@@ -29,6 +30,34 @@ View3D::~View3D() {
     gpu3d().release_texture(cube_copy_);
     gpu3d().release_buffer(quad_vb_);
     gpu3d().release_buffer(quad_ib_);
+    delete clip_.vb; // (views of the frame ring: upload_clipped)
+    delete clip_.ib;
+}
+
+// The guard band's pieces (find_clipped) in the frame's ring memory, which lasts until the GPU has drawn the frame: clip_'s
+// buffers point into it. False when the ring has no room (the static draws then keep every triangle).
+bool View3D::upload_clipped(SDL_GPUCommandBuffer*, const Mat4& view, const Mat4& proj, const Vec3& eye,
+                            const std::vector<DrawItem>& items, const DrawOptions& opt) {
+    find_clipped(view, proj, eye, items, opt);
+    if (clip_tris_.empty()) return true;
+    gxm::Device& d = gpu3d().device();
+    const size_t vsize = clip_corners_.size() * sizeof(ClipVertex), isize = clip_tris_.size() * sizeof(u32);
+    void* v = d.frame_alloc(vsize, 16);
+    void* i = v ? d.frame_alloc(isize, 16) : nullptr;
+    if (!i) {
+        static bool warned = false;
+        if (!warned) LOG_WARN("gxm 3D: no frame memory for %zu guard-band corners: drawn unclipped", clip_corners_.size());
+        warned = true;
+        clipped_.clear();
+        return false;
+    }
+    std::memcpy(v, clip_corners_.data(), vsize);
+    std::memcpy(i, clip_tris_.data(), isize);
+    if (!clip_.vb) clip_.vb = new SDL_GPUBuffer;
+    if (!clip_.ib) clip_.ib = new SDL_GPUBuffer;
+    clip_.vb->data = v, clip_.vb->size = u32(vsize), clip_.vb->vertices = false;
+    clip_.ib->data = i, clip_.ib->size = u32(isize), clip_.ib->vertices = false;
+    return true;
 }
 
 void View3D::flush_batch() {
@@ -84,7 +113,7 @@ SDL_GPUTexture* View3D::placeholder_cube() {
 // The scene into `target` (w x h of it): cleared to opt.clear, the early items, then the late ones. (Depth and stencil
 // start from the target's background values: the far plane, 0.)
 bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
-                       const std::vector<DrawItem>& items, const DrawOptions& opt) {
+                       const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard) {
     if (!target || !target->surface.target) return false;
     if (!opt.env_cube) placeholder_cube();
     if (has_depth_reset(items)) ensure_quad();
@@ -92,7 +121,7 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     g.begin_scene(target, w, h);
     g.renderer2d().fill_scene({opt.clear[0], opt.clear[1], opt.clear[2], opt.clear[3]});
     sceGxmSetFrontStencilRef(g.device().context(), 1); // (the frame alpha's full bit: PipelineKey::stencil)
-    guard_on_ = false;
+    guard_on_ = guard && opt.guard_near > 0 && upload_clipped(nullptr, view, proj, eye, items, opt);
     hdr_active_ = false;
     osp_pass_ = 0;
     one_sample_pass_ = false;
@@ -123,7 +152,7 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     flush_batch();
     if (!ensure_target(renderer, pw, ph)) return;
     used_w_ = pw, used_h_ = ph;
-    if (!scene_gxm(color_, pw, ph, view, proj, eye, items, opt)) return;
+    if (!scene_gxm(color_, pw, ph, view, proj, eye, items, opt, true)) return;
     composed_.texture = wrapper_;
     composed_.src = {0, 0, float(pw), float(ph)};
     composite(renderer, rect, opt);
