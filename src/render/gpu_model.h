@@ -129,6 +129,11 @@ public:
         std::vector<Sphere> primitive_spheres; // parallel to `primitives`
         std::vector<u8> primitive_min_alpha;   // parallel to `primitives`: minimum vertex alpha byte (0..255)
         std::vector<u8> primitive_tex_min_alpha; // parallel to `primitives`: minimum texel alpha in uv_region (empty: use TextureInfo::min_alpha)
+        // Parallel to `primitives`, or empty: a number (above 0) that two primitives of the model share when they are
+        // equal in everything but their indices (first_index, index_count), so View3D::encode draws the second with
+        // the state it set for the first. Made when the model is (compute_primitive_states); a mesh handed out to be
+        // changed (mutable_mesh) has none.
+        std::vector<u32> primitive_state;
         bool operator==(const MeshInfo&) const = default;
     };
     struct TextureInfo {
@@ -181,6 +186,7 @@ public:
     const std::vector<MeshInfo>& meshes() const { return meshes_; }
     MeshInfo* mutable_mesh(size_t mesh_index) {
         note_gpu_change(); // (what the caller does with it is not seen)
+        if (mesh_index < meshes_.size()) meshes_[mesh_index].primitive_state.clear(); // (its primitives may change)
         return mesh_index < meshes_.size() ? &meshes_[mesh_index] : nullptr;
     }
     // Replaces geometry from already-flattened buffers and precomputed MeshInfos (skips assemble() and sqrt() bounds).

@@ -188,6 +188,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         ++stats_.draw_calls;
         pending.count = 0;
     };
+    // Counts the changes of what draw_prim_one sets for a primitive (the pipeline and stencil reference, the samplers,
+    // the lighting and fragment blocks): while it stands, the pass has what the last primitive drawn set (last_prim).
+    u32 state_serial = 1;
     SDL_GPUGraphicsPipeline* bound = nullptr;
     u64 bound_key_packed = 0;
     bool has_bound_key = false;
@@ -207,6 +210,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         if (hdr_active_) key.hdr = true;
         const u64 packed = key.pack();
         if (has_bound_key && packed == bound_key_packed) return true; // (bound, its stencil reference set)
+        ++state_serial;
         SDL_GPUGraphicsPipeline* p = get_pipeline(key);
         if (!p) return false; // (not drawn; what is bound stays, under its own key)
         if (p != bound) flush(), enc.bind_pipeline(p);
@@ -226,6 +230,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         for (int i = 0; i < 3 && same; ++i)
             same = sbs[i].texture == bound_sbs[i].texture && sbs[i].sampler == bound_sbs[i].sampler;
         if (same) return;
+        ++state_serial;
         flush();
         enc.bind_samplers(sbs, 3);
         std::copy(std::begin(sbs), std::end(sbs), bound_sbs);
@@ -233,6 +238,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     };
     auto bind_sampler0 = [&](const SDL_GPUTextureSamplerBinding& sb) {
         if (sbs_bound_count == 1 && sb.texture == bound_sbs[0].texture && sb.sampler == bound_sbs[0].sampler) return;
+        ++state_serial;
         flush();
         enc.bind_samplers(&sb, 1);
         bound_sbs[0] = sb;
@@ -242,6 +248,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     bool vl_pushed = false;
     auto push_lighting = [&](const VertexLighting& vl) {
         if (vl_pushed && std::memcmp(&vl, &pushed_vl, sizeof(vl)) == 0) return;
+        ++state_serial;
         flush();
         enc.push_vertex_uniforms(1, &vl, sizeof(vl));
         pushed_vl = vl, vl_pushed = true;
@@ -251,6 +258,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     int fu_kind = 0; // 0 = none, 1 = fast, 2 = fast with uv_region, 3 = full
     auto push_fragment = [&](const FragmentUniforms& u) {
         if (fu_kind == 3 && std::memcmp(&u, &pushed_fu, sizeof(u)) == 0) return;
+        ++state_serial;
         flush();
         enc.push_fragment_uniforms(0, &u, sizeof(u));
         pushed_fu = u, fu_kind = 3;
@@ -259,6 +267,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const int kind = with_uvr ? 2 : 1;
         const size_t sz = with_uvr ? 80 : 48;
         if (fu_kind == kind && std::memcmp(&u, &pushed_ffu, sz) == 0) return;
+        ++state_serial;
         flush();
         enc.push_fragment_uniforms(0, &u, u32(sz));
         std::memcpy(&pushed_ffu, &u, sz);
@@ -360,14 +369,118 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const u8 vert_min = pi < v.mesh->primitive_min_alpha.size() ? v.mesh->primitive_min_alpha[pi] : u8(0);
         return (float(tex_min) * float(vert_min)) * (1.0f / 65025.0f) > aref + 0.004f;
     };
+    // Whether none of primitive pi's triangles is clipped at the guard band or GT3's far plane (PipelineKey::no_discard):
+    // as the sort found it (pre_flags), the mesh's own answer, the guard band's listing (`clip_it`: its range there), or
+    // its sphere before the far plane.
+    auto prim_unclipped = [&](const Visible& v, size_t pi, u8 pre_flags, bool guard, const ClipRange*& clip_it) {
+        if (pre_flags & 1u) return (pre_flags & 2u) != 0;
+        if (v.no_clip) return true;
+        if (guard && !v.item->late && v.item->model->geometry()) {
+            clip_it = clipped(v.item, v.mesh, pi);
+            return clip_it == nullptr;
+        }
+        if (!guard && pi < v.mesh->primitive_spheres.size()) {
+            const float far = item_far(*v.item, opt);
+            if (far <= 0) return true;
+            if (clip_scale(*v.item) == 1.0f) {
+                const GpuModel::MeshInfo::Sphere& ps = v.mesh->primitive_spheres[pi];
+                const Vec3 c = v.is_id ? ps.center : v.world.transform_point(ps.center);
+                const float w = view_proj.at(3, 0) * c.x + view_proj.at(3, 1) * c.y +
+                                view_proj.at(3, 2) * c.z + view_proj.at(3, 3);
+                if (w + ps.radius * v.scale < far) return true;
+            }
+        }
+        return false;
+    };
+    // The last primitive draw_prim_one drew, with what it found: a primitive of the same item, pass (half) and state
+    // (GpuModel::MeshInfo::primitive_state: every field of scene::Primitive but its indices) whose own tests answer the
+    // same, while the pass still has what that one set (state_serial), has nothing to work out or set: its indices and
+    // its clipped pieces are drawn, as the whole of draw_prim_one would.
+    struct LastPrim {
+        const DrawItem* item = nullptr;
+        u32 state = 0;  // 0: none
+        u32 serial = 0; // state_serial once its state was set
+        int half = 0;
+        u8 pre_flags = 0;
+        bool unclipped = false;  // prim_unclipped's answer
+        bool alpha_test = false; // the alpha test left on
+        bool elision = false;    // alpha_always_passes was asked (at aref): a primitive's own answer
+        bool clips = false;      // its clipped pieces follow its draw (draw_clipped)
+        bool guard = false;
+        float aref = 0;
+        PipelineKey key;
+    } last_prim;
     auto draw_prim_one = [&](const Visible& v, const scene::Primitive& p, int half, u8 pre_flags = 0) {
         if (p.index_count == 0) return;
+        const size_t pi = size_t(&p - v.mesh->primitives.data());
+        const GpuModel* model = v.item->model;
+        PipelineKey key;
+        bool guard = false;
+        const ClipRange* clip_it = nullptr;
+        // The primitive's indices: onto the pending draw when they follow its own, else a new one.
+        auto queue = [&] {
+            const u32 first = v.mesh->index_offset + p.first_index;
+            const s32 voff = model->draw_vertex_offset(*v.mesh);
+            const u32 instances = u32(std::max(v.copies, 1));
+            if (pending.count > 0 && pending.first + pending.count == first &&
+                pending.vertex_offset == voff && pending.instances == instances)
+                pending.count += p.index_count;
+            else {
+                flush();
+                pending = {first, p.index_count, voff, instances};
+            }
+            stats_.triangles += p.index_count / 3 * instances;
+        };
+        // The triangles GT3 clips at the guard band: their pieces (upload_clipped), in place of the
+        // ones the draw leaves out (model.vert).
+        auto draw_clipped = [&] {
+            if (!guard || clip_meshes_.empty()) return;
+            const ClipRange* const it = clip_it ? clip_it : clipped(v.item, v.mesh, pi);
+            if (!it || it->count == 0) return;
+            PipelineKey clip_key = key;
+            clip_key.clipped = true;
+            clip_key.no_discard = false;
+            clip_key.env_refl = false;
+            if (!bind(clip_key)) return;
+            flush();
+            enc.bind_buffers(clip_.vb, clip_.ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            bound_model = nullptr; // the next mesh binds its own buffers again
+            enc.draw(it->count, 1, it->first, 0);
+            ++stats_.draw_calls;
+        };
+        const u32 prim_state = v.copies == 0 && pi < v.mesh->primitive_state.size() ? v.mesh->primitive_state[pi] : 0;
+        if (prim_state && prim_state == last_prim.state && v.item == last_prim.item && half == last_prim.half &&
+            pre_flags == last_prim.pre_flags && state_serial == last_prim.serial) {
+            guard = last_prim.guard;
+            const bool unclipped = prim_unclipped(v, pi, pre_flags, guard, clip_it);
+            bool alpha_test = last_prim.alpha_test;
+            if (last_prim.elision) {
+                alpha_test = !alpha_always_passes(v, p, pi, last_prim.aref);
+                if (!alpha_test && half == 2) return; // (as below)
+            }
+            if (unclipped == last_prim.unclipped && alpha_test == last_prim.alpha_test) {
+                key = last_prim.key;
+                use_mesh(v, false);
+                queue();
+                if (last_prim.clips) draw_clipped();
+                return;
+            }
+            clip_it = nullptr;
+        }
+        bool elision = false;
+        float elision_ref = 0;
+        // Before the draw of a primitive whose state is set: kept for the next one (last_prim).
+        auto keep = [&](bool unclipped, bool alpha_test, bool clips) {
+            last_prim.item = v.item, last_prim.state = prim_state, last_prim.serial = state_serial, last_prim.half = half;
+            last_prim.pre_flags = pre_flags, last_prim.unclipped = unclipped, last_prim.alpha_test = alpha_test;
+            last_prim.elision = elision, last_prim.clips = clips, last_prim.guard = guard, last_prim.aref = elision_ref;
+            last_prim.key = key;
+        };
         if (v.item->hide_glass && (p.flags & scene::kGlass)) return;
         // The mask: what covers the picture (not the depth-only, alpha-only or added passes).
         if (spin_mask && (p.flags & (scene::kDepthOnly | scene::kAlphaOnly | scene::kAdditive | scene::kMultiplyDest)))
             return;
         bool background = v.item->background;
-        PipelineKey key;
         key.blend = (p.flags & scene::kMultiplyDest) ? BlendMode::MultiplyDest
                     : (p.flags & scene::kAdditive)   ? BlendMode::Additive
                     : (p.flags & scene::kAlphaBlend) ? BlendMode::Alpha
@@ -479,30 +592,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         }
         // HDR draws use the full model.frag so PLAIN stays free of the HDR lamp-glow path (and dead varyings).
         if (hdr_active_ && !key.gs_filter) key.plain = false;
-        const size_t pi = size_t(&p - v.mesh->primitives.data());
-        const bool guard = guard_on_ && v.item->guard_band;
+        guard = guard_on_ && v.item->guard_band;
         // Per-primitive clip check: if the mesh touched the guard band, upload_clipped already marked
         // every primitive with any visible vertex outside the guard band (clipped()).
-        const ClipRange* clip_it = nullptr;
-        bool prim_no_clip = (pre_flags & 1u) ? ((pre_flags & 2u) != 0) : v.no_clip;
-        if (!(pre_flags & 1u) && !prim_no_clip && !key.clipped) {
-            if (guard && !v.item->late && v.item->model->geometry()) {
-                clip_it = clipped(v.item, v.mesh, pi);
-                if (!clip_it) prim_no_clip = true;
-            } else if (!guard && pi < v.mesh->primitive_spheres.size()) {
-                const float far = item_far(*v.item, opt);
-                if (far <= 0) {
-                    prim_no_clip = true;
-                } else if (clip_scale(*v.item) == 1.0f) {
-                    const GpuModel::MeshInfo::Sphere& ps = v.mesh->primitive_spheres[pi];
-                    const Vec3 c = v.is_id ? ps.center : v.world.transform_point(ps.center);
-                    const float w = view_proj.at(3, 0) * c.x + view_proj.at(3, 1) * c.y +
-                                    view_proj.at(3, 2) * c.z + view_proj.at(3, 3);
-                    if (w + ps.radius * v.scale < far) prim_no_clip = true;
-                }
-            }
-        }
-        const GpuModel* model = v.item->model;
+        const bool prim_no_clip = prim_unclipped(v, pi, pre_flags, guard, clip_it);
         const bool textured_p =
             v.item->texture || (p.texture >= 0 && model->textures()[size_t(p.texture)].has_texture());
         const bool blended_p = key.blend != BlendMode::Opaque;
@@ -513,6 +606,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         if (!(pre_flags & 1u) && alpha_test_active && v.item->alpha >= 1.0f && !v.item->wheel_blur && !v.item->texture && !vertex_env_p &&
             half != 6) {
             const float aref = p.alpha_ref >= 0 ? p.alpha_ref : blended_p ? opt.blend_alpha_ref : opt.alpha_ref;
+            elision = true, elision_ref = aref;
             if (alpha_always_passes(v, p, pi, aref)) {
                 if (half == 2) return; // kAlphaFailBlend failing pass can never draw a pixel
                 alpha_test_active = false;
@@ -581,39 +675,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                              !one_sample_pass_ && ctx_.sample_count() != SDL_GPU_SAMPLECOUNT_1;
         if (!bind(key)) return;
         use_mesh(v, false);
-        // The primitive's indices: onto the pending draw when they follow its own, else a new one.
-        auto queue = [&] {
-            const u32 first = v.mesh->index_offset + p.first_index;
-            const s32 voff = model->draw_vertex_offset(*v.mesh);
-            const u32 instances = u32(std::max(v.copies, 1));
-            if (pending.count > 0 && pending.first + pending.count == first &&
-                pending.vertex_offset == voff && pending.instances == instances)
-                pending.count += p.index_count;
-            else {
-                flush();
-                pending = {first, p.index_count, voff, instances};
-            }
-            stats_.triangles += p.index_count / 3 * instances;
-        };
-        // The triangles GT3 clips at the guard band: their pieces (upload_clipped), in place of the
-        // ones the draw leaves out (model.vert).
-        auto draw_clipped = [&] {
-            if (!guard || clip_meshes_.empty()) return;
-            const ClipRange* const it = clip_it ? clip_it : clipped(v.item, v.mesh, pi);
-            if (!it || it->count == 0) return;
-            PipelineKey clip_key = key;
-            clip_key.clipped = true;
-            clip_key.no_discard = false;
-            clip_key.env_refl = false;
-            if (!bind(clip_key)) return;
-            flush();
-            enc.bind_buffers(clip_.vb, clip_.ib, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            bound_model = nullptr; // the next mesh binds its own buffers again
-            enc.draw(it->count, 1, it->first, 0);
-            ++stats_.draw_calls;
-        };
         // Zero-sampler, zero-UBO fast path (no_color_frag / alpha_zero_frag): skips all uniform/sampler work.
         if (key.alpha_zero || key.prepass || (key.depth_only && key.no_discard)) {
+            keep(prim_no_clip, alpha_test_active, false);
             queue();
             return;
         }
@@ -759,6 +823,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                 ffu.tex_size[2] = 1.0f / fw, ffu.tex_size[3] = 1.0f / fh;
             }
             push_fast_fragment(ffu, key.fast_uvr);
+            keep(prim_no_clip, alpha_test_active, true);
             queue();
             draw_clipped();
             return;
@@ -918,6 +983,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             vl_on = vertex_lit || vertex_env_p || color_2x;
         }
         push_fragment(fu);
+        keep(prim_no_clip, alpha_test_active, true);
         queue();
         draw_clipped();
     };
@@ -929,6 +995,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     glass_drawn.clear();
     // The quad over the viewport with the pipeline bound (alpha_quad, reset_depth).
     auto draw_quad = [&] {
+        ++state_serial;
         flush();
         enc.bind_buffers(quad_vb_, quad_ib_, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         bound_model = nullptr; // the next mesh binds its own buffers again

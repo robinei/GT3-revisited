@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 // What GpuModel does without the GPU: the meshes' draw ranges, the textures' least alphas, the texels prepared on a worker,
 // the updates compared with the last. (gpu_model.cpp: its buffers and textures on the device.)
@@ -171,6 +172,36 @@ void compute_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, c
     }
 }
 
+void compute_primitive_states(std::vector<GpuModel::MeshInfo>& meshes) {
+    // The primitives seen so far, each with its indices taken off, by a hash of a few of their fields: equal ones
+    // (scene::Primitive's own ==, so a field added there is compared here) take the first one's number.
+    std::unordered_multimap<u64, u32> by_hash;
+    std::vector<scene::Primitive> seen;
+    for (GpuModel::MeshInfo& m : meshes) {
+        m.primitive_state.resize(m.primitives.size());
+        for (size_t pi = 0; pi < m.primitives.size(); ++pi) {
+            scene::Primitive p = m.primitives[pi];
+            p.first_index = 0, p.index_count = 0;
+            u32 bits[6];
+            std::memcpy(bits, p.uv_region, 16);
+            std::memcpy(bits + 4, &p.alpha_ref, 4);
+            std::memcpy(bits + 5, p.material.diffuse, 4);
+            u64 h = u64(p.flags) * 0x9E3779B97F4A7C15ull ^ u64(u32(p.texture + 1)) * 0xC2B2AE3D27D4EB4Full;
+            for (u32 b : bits) h = (h ^ b) * 0x100000001B3ull;
+            u32 id = 0;
+            const auto range = by_hash.equal_range(h);
+            for (auto it = range.first; it != range.second && !id; ++it)
+                if (seen[it->second - 1] == p) id = it->second;
+            if (!id) {
+                seen.push_back(p);
+                id = u32(seen.size());
+                by_hash.emplace(h, id);
+            }
+            m.primitive_state[pi] = id;
+        }
+    }
+}
+
 } // namespace gpu_model_internal
 
 using namespace gpu_model_internal;
@@ -194,6 +225,7 @@ GpuModel::Prepared GpuModel::prepare(BlockFormat format, const scene::Model& mod
     Prepared p;
     assemble(model.meshes, model.textures.size(), wireframe, p.vertices, p.indices, p.meshes);
     compute_primitive_tex_min_alphas(p.meshes, model.textures);
+    compute_primitive_states(p.meshes);
     p.index16 = fits_u16(model.meshes, p.indices);
     if (p.index16) {
         p.indices16.resize(p.indices.size());

@@ -61,6 +61,7 @@ void GpuModel::build(const scene::Model& model, scene::Model* taken, bool wirefr
     std::vector<u32> indices;
     assemble(model.meshes, model.textures.size(), wireframe, vertices, indices, meshes_);
     compute_primitive_tex_min_alphas(meshes_, model.textures);
+    compute_primitive_states(meshes_);
     index_nodes();
     vertex_count_ = vertices.size();
     index16_ = fits_u16(model.meshes, indices);

@@ -30,5 +30,7 @@ inline void bake_indices(const std::vector<GpuModel::MeshInfo>& meshes, const st
     }
 }
 void compute_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const std::vector<scene::Texture>& textures);
+// GpuModel::MeshInfo::primitive_state of every mesh.
+void compute_primitive_states(std::vector<GpuModel::MeshInfo>& meshes);
 
 } // namespace gt3r::render::gpu_model_internal
