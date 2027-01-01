@@ -120,32 +120,35 @@ namespace {
 // the one's complement, its +1 placed in the next row at the row's own column), four 4:2 compressors and a 3:2 in three
 // levels (rows 0-3, 4-7, 8-11 and 12 alone), then a carry-propagate add of the two vectors above column 16 only: the carry
 // out of the low 16 columns is lost, so a product is now and then one below the chopped exact one.
-inline void full_add(u64 a, u64 b, u64 c, u64& s, u64& k) { s = a ^ b ^ c, k = ((a & b) | (a & c) | (b & c)) << 1; }
-inline void compress42(u64 a, u64 b, u64 c, u64 d, u64& s, u64& k) {
-    u64 s1, c1;
+inline void full_add(u32 a, u32 b, u32 c, u32& s, u32& k) { s = a ^ b ^ c, k = ((a & b) | (a & c) | (b & c)) << 1; }
+inline void compress42(u32 a, u32 b, u32 c, u32 d, u32& s, u32& k) {
+    u32 s1, c1;
     full_add(b, c, d, s1, c1);
     full_add(s1, a, c1, s, k);
 }
-u64 booth_tree_product(u64 x, u64 y) {
-    u64 r[13];
-    u64 plus_one = 0;
-    for (int i = 0; i < 13; ++i) {
+// The carry the tree loses (0 or 1, in units of column 16). The two vectors sum to the exact product, so the tree's result
+// is the product less this carry; and every step of the tree moves bits upward only, so the vectors' low 16 columns need
+// the rows' low 16 columns alone: 32-bit registers, rows 0-7 and row 7's +1 (rows 9-12 and their +1s start above).
+u32 lost_carry(u32 x, u32 y) {
+    if (y == 0x800000u) return 0; // a power of two: its digits are in rows 11 and 12 alone, nothing in the low columns
+    u32 r[9];
+    u32 plus_one = 0; // the row below's +1, at that row's column
+    for (int i = 0; i < 8; ++i) {
         const int lo = i ? int((y >> (2 * i - 1)) & 1) : 0;
         const int d = -2 * int((y >> (2 * i + 1)) & 1) + int((y >> (2 * i)) & 1) + lo;
-        const u64 m = x * u64(d < 0 ? -d : d);
-        r[i] = (d < 0 ? ~m : m) << (2 * i);
-        if (d < 0) plus_one |= u64(1) << (2 * i);
+        const u32 m = d == 2 || d == -2 ? x << 1 : d ? x : 0;
+        r[i] = ((d < 0 ? ~m : m) << (2 * i)) | plus_one;
+        plus_one = d < 0 ? u32(1) << (2 * i) : 0;
     }
-    for (int i = 0; i < 12; ++i) r[i + 1] |= plus_one & (u64(1) << (2 * i));
-    u64 s0, c0, s1, c1, s2, c2, s3, c3, s4, c4, s, c;
+    r[8] = plus_one;
+    u32 s0, c0, s1, c1, s2, c2, s3, c3, s4, c4, s, c;
     compress42(r[0], r[1], r[2], r[3], s0, c0);
     compress42(r[4], r[5], r[6], r[7], s1, c1);
-    compress42(r[8], r[9], r[10], r[11], s2, c2);
+    compress42(r[8], 0, 0, 0, s2, c2);
     compress42(s0, c0, s1, c1, s3, c3);
-    full_add(s2, c2, r[12], s4, c4);
+    full_add(s2, c2, 0, s4, c4);
     compress42(s3, c3, s4, c4, s, c);
-    constexpr u64 kMask = (u64(1) << 48) - 1;
-    return ((((s & kMask) >> 16) + ((c & kMask) >> 16)) << 16) & kMask;
+    return ((s & 0xFFFFu) + (c & 0xFFFFu)) >> 16;
 }
 } // namespace
 
@@ -153,12 +156,12 @@ u32 mul(u32 a, u32 b, Flags* f) {
     const u32 sign = (a ^ b) & 0x80000000u;
     const u32 ea = (a >> 23) & 0xFF, eb = (b >> 23) & 0xFF;
     if (!ea || !eb) return sign;
-    const u64 x = (a & 0x7FFFFFu) | 0x800000u, y = (b & 0x7FFFFFu) | 0x800000u;
-    u64 p = x * y;
+    const u32 x = (a & 0x7FFFFFu) | 0x800000u, y = (b & 0x7FFFFFu) | 0x800000u;
+    u64 p = u64(x) * y;
     const u32 hi = u32(p >> 47) & 1;
     // The lost carry is one unit of column 16: it can only move the result when the bits below the result's last place are
     // under 2^16, so only then does the tree need working out.
-    if ((p & ((u64(1) << (23 + hi)) - 1)) < (u64(1) << 16)) p = booth_tree_product(x, y);
+    if ((p & ((u64(1) << (23 + hi)) - 1)) < (u64(1) << 16)) p -= u64(lost_carry(x, y)) << 16;
     const u32 top = u32(p >> 47) & 1;
     const s32 e = s32(ea + eb) - 127 + s32(top);
     if (e <= 0) {
@@ -180,21 +183,23 @@ namespace {
 // (weights 2^0 .. 2^-24), never corrected: the top 24 bits are the result, so a quotient is the chopped one or one above.
 // In software every digit's three possible remainders are formed and the digit picks one with masks (no branches: the digits
 // are random). No register mask either: bits only move up, and the selection reads fixed places.
+// The registers are 32 bits wide here: each bit of the vectors comes from bits at or below its place, and the selection
+// reads bits 22..25, so what would run off the top never matters (on 32-bit CPUs 64-bit vectors cost twice the work).
 u32 srt_quotient(u32 x, u32 y) {
-    const u64 d = u64(y) << 1, nd = ~d; // 25 fraction bits; -d as ~d plus a carry-in
-    u64 s = x, c = 0, vs = s, vc = 0;   // x / 2
-    s64 q = 0;
+    const u32 d = y << 1, nd = ~d; // 25 fraction bits; -d as ~d plus a carry-in
+    u32 s = x, c = 0, vs = s, vc = 0; // x / 2
+    s32 q = 0;
     for (int j = 0; j < 25; ++j) {
-        const u64 s2 = s << 1, c2 = c << 1, x2 = s2 ^ c2, a2 = s2 & c2;
-        const u32 top = u32((vs >> 23) + (vc >> 23)) & 7, low = u32((vs | vc) >> 22) & 1;
-        const u64 zero = 0 - u64((0xC001u >> (top * 2 + low)) & 1), neg = 0 - u64(top >> 2); // 0: top 0 with low 0, or top 7
-        const u64 plus = ~zero & ~neg, minus = ~zero & neg;
+        const u32 s2 = s << 1, c2 = c << 1, x2 = s2 ^ c2, a2 = s2 & c2;
+        const u32 top = ((vs >> 23) + (vc >> 23)) & 7, low = ((vs | vc) >> 22) & 1;
+        const u32 zero = 0 - ((0xC001u >> (top * 2 + low)) & 1), neg = 0 - (top >> 2); // 0: top 0 with low 0, or top 7
+        const u32 plus = ~zero & ~neg, minus = ~zero & neg;
         s = (x2 & zero) | ((x2 ^ nd) & plus) | ((x2 ^ d) & minus);
         c = ((a2 << 1) & zero) | ((((a2 | (x2 & nd)) << 1) | 1) & plus) | (((a2 | (x2 & d)) << 1) & minus);
         vs = (s2 & zero) | (s & ~zero), vc = (c2 & zero) | (c & ~zero);
-        q = q * 2 + s64(plus & 1) - s64(minus & 1);
+        q = q * 2 + s32(plus & 1) - s32(minus & 1);
     }
-    return u32(u64(q) >> ((q >> 24) ? 1 : 0)) & 0xFFFFFFu;
+    return (u32(q) >> ((q >> 24) ? 1 : 0)) & 0xFFFFFFu;
 }
 
 // The same unit's square root: the root s built from 0 by 25 digits (weights 2^-1 .. 2^-25) of the same selection, the
@@ -202,21 +207,21 @@ u32 srt_quotient(u32 x, u32 y) {
 // fraction bits; the root multiple s + q 2^-(j+2) enters the adder at 25 fraction bits (complemented there, its carry-in at
 // that last place). Uncorrected; the top 24 bits of s are the result.
 u32 srt_root(u32 x, bool odd) {
-    constexpr u64 kAdder = ~u64(1); // the multiple's bits at the adder (not its 26th fraction bit)
-    u64 s = u64(x) << int(odd), c = 0, vs = s, vc = 0, root = 0; // x' / 2 and s at 26 fraction bits
+    constexpr u32 kAdder = ~u32(1); // the multiple's bits at the adder (not its 26th fraction bit)
+    u32 s = x << int(odd), c = 0, vs = s, vc = 0, root = 0; // x' / 2 and s at 26 fraction bits (32-bit registers, as above)
     for (int j = 0; j < 25; ++j) {
-        const u64 s2 = s << 1, c2 = c << 1, x2 = s2 ^ c2, a2 = s2 & c2;
-        const u64 step = u64(1) << (24 - j); // 2^-(j+2)
-        const u64 mp = ~(root + step) & kAdder, mn = (root - step) & kAdder; // -(s + step): complement plus a carry-in
-        const u32 top = u32((vs >> 24) + (vc >> 24)) & 7, low = u32((vs | vc) >> 23) & 1;
-        const u64 zero = 0 - u64((0xC001u >> (top * 2 + low)) & 1), neg = 0 - u64(top >> 2);
-        const u64 plus = ~zero & ~neg, minus = ~zero & neg;
+        const u32 s2 = s << 1, c2 = c << 1, x2 = s2 ^ c2, a2 = s2 & c2;
+        const u32 step = u32(1) << (24 - j); // 2^-(j+2)
+        const u32 mp = ~(root + step) & kAdder, mn = (root - step) & kAdder; // -(s + step): complement plus a carry-in
+        const u32 top = ((vs >> 24) + (vc >> 24)) & 7, low = ((vs | vc) >> 23) & 1;
+        const u32 zero = 0 - ((0xC001u >> (top * 2 + low)) & 1), neg = 0 - (top >> 2);
+        const u32 plus = ~zero & ~neg, minus = ~zero & neg;
         s = (x2 & zero) | ((x2 ^ mp) & plus) | ((x2 ^ mn) & minus);
         c = ((a2 << 1) & zero) | ((((a2 | (x2 & mp)) << 1) | 2) & plus) | (((a2 | (x2 & mn)) << 1) & minus);
         vs = (s2 & zero) | (s & ~zero), vc = (c2 & zero) | (c & ~zero);
         root += (2 * step) & plus, root -= (2 * step) & minus;
     }
-    return u32(root >> 2) & 0xFFFFFFu;
+    return (root >> 2) & 0xFFFFFFu;
 }
 } // namespace
 
@@ -246,9 +251,14 @@ u32 quotient(u32 x, u32 y) { // (24-bit mantissas)
     if (g_quotients.find(slot, key, r)) return r | 0x800000u;
     // The recurrence is the chopped quotient where it cannot end above it: an exact one, and for x >= y one whose dropped
     // half (the 25th digit, a guard) is under 1/2 (its remainder stays under d, so the 25 digits are within one of q).
+    // (The floor of x 2^23 / y, or 2^24 for x < y, from the double quotient, which is within one of it: a 64-bit integer
+    // division is a library call on 32-bit CPUs.)
     const bool big = x >= y;
-    const u64 n = u64(x) << (big ? 23 : 24), chop = n / y, rem = n - chop * y;
-    r = rem == 0 || (big && 2 * rem < y) ? u32(chop) : srt_quotient(x, y);
+    u32 chop = u32(double(x) * (big ? 8388608.0 : 16777216.0) / double(y));
+    s64 rem = s64(u64(x) << (big ? 23 : 24)) - s64(u64(chop) * y);
+    if (rem < 0) --chop, rem += y;
+    else if (rem >= s64(y)) ++chop, rem -= y;
+    r = rem == 0 || (big && 2 * u32(rem) < y) ? chop : srt_quotient(x, y);
     g_quotients.put(slot, key, r);
     return r;
 }
@@ -259,7 +269,8 @@ u32 root(u32 x, bool odd) {
     if (g_roots.find(slot, key, r)) return r | 0x800000u;
     // Likewise the chopped root wherever the exact root's 25th bit (the guard) is 0 (checked on every mantissa and parity).
     const u64 n = u64(x) << (27 + int(odd)); // X 2^50: its root is sqrt(X) 2^25
-    u64 g = u64(std::sqrt(double(n)));       // (exact to within one; made the floor below)
+    // (exact to within one; made the floor below. The product is n, exactly, without a 64-bit conversion.)
+    u64 g = u32(std::sqrt(double(x) * (odd ? 268435456.0 : 134217728.0)));
     while (g * g > n) --g;
     while ((g + 1) * (g + 1) <= n) ++g;
     r = (g & 2) == 0 ? u32(g >> 2) : srt_root(x, odd);
