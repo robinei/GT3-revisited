@@ -136,6 +136,12 @@ private:
     State state_{}, bound_{};
     bool state_set_ = false; // the GPU state is bound_'s for this scene
     bool whole_ = false;     // emit to the whole target, ignoring the view's clip (clears)
+    // A clear of the display's buffer, drawn first in the next scene on it (ensure_scene) or before the buffer is presented or
+    // read: a frame's clear does not take a scene of its own before the 3D's scenes on other surfaces.
+    bool pending_clear_ = false;
+    SDL_FColor clear_color_{};
+    void emit_clear(const SDL_FColor& c);
+    void emit_pending_clear();
     Vertex* vertices_ = nullptr;
     uint16_t* indices_ = nullptr;
     unsigned vertex_cap_ = 0, index_cap_ = 0, vertex_start_ = 0, vertex_end_ = 0, index_start_ = 0, index_end_ = 0;

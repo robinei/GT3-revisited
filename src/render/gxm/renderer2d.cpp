@@ -359,7 +359,10 @@ void Renderer2D::ensure_scene() {
         vertex_cap_ = index_cap_ = vertex_start_ = vertex_end_ = index_start_ = index_end_ = 0;
     }
     const Surface* want = target_ ? &target_->surface : nullptr;
-    if (device_.in_scene() && device_.scene_surface() == want) return;
+    if (device_.in_scene() && device_.scene_surface() == want) {
+        if (!want) emit_pending_clear();
+        return;
+    }
     flush();
     device_.begin_scene(want);
     state_set_ = false;
@@ -374,6 +377,13 @@ void Renderer2D::ensure_scene() {
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 0, 0);
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
     sceGxmSetFrontDepthBias(ctx, 0, 0);
+    if (!want) emit_pending_clear();
+}
+
+void Renderer2D::emit_pending_clear() {
+    if (!pending_clear_ || target_) return;
+    pending_clear_ = false; // (first: emit_clear's ensure_scene comes back here)
+    emit_clear(clear_color_);
 }
 
 void Renderer2D::bind(const State& s) {
@@ -539,9 +549,17 @@ Renderer2D::State Renderer2D::texture_state(Texture2D* t, bool wrap_u, bool wrap
 // Drawing
 
 void Renderer2D::clear() {
+    if (!target_) { // (emit_pending_clear; a later clear covers it)
+        pending_clear_ = true, clear_color_ = draw_color;
+        if (device_.in_scene() && !device_.scene_surface()) emit_pending_clear(); // (a scene on it already open: in its order)
+        return;
+    }
+    emit_clear(draw_color);
+}
+
+void Renderer2D::emit_clear(const SDL_FColor& c) {
     const float w = float(target_ ? target_->pub.w : int(device_.options().width));
     const float h = float(target_ ? target_->pub.h : int(device_.options().height));
-    const SDL_FColor& c = draw_color;
     const Point q[4] = {{0, 0, 0, 0, c.r, c.g, c.b, c.a}, {w, 0, 0, 0, c.r, c.g, c.b, c.a}, {0, h, 0, 0, c.r, c.g, c.b, c.a},
                         {w, h, 0, 0, c.r, c.g, c.b, c.a}};
     State s;
@@ -698,6 +716,7 @@ SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {
     }
     const SDL_Rect whole{0, 0, target_ ? target_->pub.w : int(device_.options().width), target_ ? target_->pub.h : int(device_.options().height)};
     if (!SDL_GetRectIntersection(&r, &whole, &r)) return nullptr;
+    if (!target_ && pending_clear_) ensure_scene(); // (the clear drawn)
     flush();
     device_.finish();
     SDL_Surface* out = SDL_CreateSurface(r.w, r.h, SDL_PIXELFORMAT_RGBA32);
@@ -711,6 +730,12 @@ SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {
 }
 
 void Renderer2D::present() {
+    if (pending_clear_) { // (the clear drawn)
+        Texture2D* target = target_;
+        target_ = nullptr;
+        ensure_scene();
+        target_ = target;
+    }
     if (!device_.in_frame()) ensure_scene();
     flush();
     if (device_.scenes_this_frame() > max_scenes_) {
