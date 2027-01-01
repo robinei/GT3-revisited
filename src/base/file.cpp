@@ -255,6 +255,8 @@ std::vector<HostName> host_dir_names(const std::string& dir) {
 bool host_make_dir(const std::string& dir) {
 #if defined(SDL_PLATFORM_ANDROID)
     if (in_tree(dir)) return !platform::document_create(dir, true).empty();
+#elif defined(__vita__)
+    return platform::vita_make_dirs(dir);
 #endif
     return SDL_CreateDirectory(dir.c_str());
 }

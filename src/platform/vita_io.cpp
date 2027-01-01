@@ -5,6 +5,7 @@
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_iostream.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 
 namespace gt3r::platform {
 
@@ -62,6 +63,30 @@ SDL_IOStream* vita_open_read(const std::string& path) {
     SDL_IOStream* s = SDL_OpenIO(&io, f);
     if (!s) sceIoClose(fd), delete f;
     return s;
+}
+
+bool vita_make_dirs(const std::string& dir) {
+    std::string path = dir;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    const size_t colon = path.find(':');
+    size_t at = colon == std::string::npos ? 0 : colon + 1; // after the drive
+    while (at < path.size() && path[at] == '/') ++at;
+    SceIoStat st{};
+    for (;;) {
+        const size_t slash = path.find('/', at);
+        const std::string part = path.substr(0, slash);
+        if (sceIoGetstat(part.c_str(), &st) < 0) {
+            if (sceIoMkdir(part.c_str(), 0777) < 0 && sceIoGetstat(part.c_str(), &st) < 0) {
+                SDL_SetError("Could not make the folder %s", part.c_str());
+                return false;
+            }
+        } else if (!SCE_S_ISDIR(st.st_mode)) {
+            SDL_SetError("%s is not a folder", part.c_str());
+            return false;
+        }
+        if (slash == std::string::npos) return true;
+        at = slash + 1;
+    }
 }
 
 } // namespace gt3r::platform
