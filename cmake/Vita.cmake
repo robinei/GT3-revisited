@@ -38,6 +38,10 @@ foreach(_fn IN ITEMS printf fprintf sprintf snprintf vprintf vfprintf vsprintf v
 endforeach()
 string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--undefined=__wrap_vsnprintf")
 
+# The system's libraries the engine calls directly (render/gxm: libgxm and the display), after everything else on the
+# link line.
+string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -lSceGxm_stub -lSceDisplay_stub -lSceSysmem_stub")
+
 # Defaults for what the Vita has no use or no library for (still overridable on the command line).
 set(GT3R_HTTP OFF CACHE BOOL "HTTP for RetroAchievements and the GameBanana mod browser")
 set(GT3R_SHADER_MODS OFF CACHE BOOL "Compile shader mods' GLSL at runtime (glslang, SPIRV-Cross)")
