@@ -21,6 +21,8 @@
 #include "render/gxm/shaders/generated/model_vert_fast_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_gxp.h"
 #include "render/gxm/shaders/generated/no_color_f_gxp.h"
+#include "render/gxm/shaders/generated/quad_v_gxp.h"
+#include "render/gxm/shaders/generated/resample_f_gxp.h"
 #include "scene/model.h"
 
 #include <algorithm>
@@ -177,6 +179,51 @@ bool Gpu3D::create(Renderer2D* r2d) {
             vertex_programs_[s][w] = d.vertex_program(id, attrs, n, &stream, 1);
         }
     }
+    // The blur's pair.
+    if (const SceGxmShaderPatcherId qv = d.register_program(shaders::quad_v_gxp), rf = d.register_program(shaders::resample_f_gxp); qv && rf) {
+        const SceGxmProgram* program = sceGxmShaderPatcherGetProgramFromId(qv);
+        const SceGxmVertexAttribute attrs[2] = {
+            {0, uint16_t(offsetof(CompactVertex, pos)), uint8_t(SCE_GXM_ATTRIBUTE_FORMAT_F32), 3, uint16_t(resource(program, "a_pos"))},
+            {0, uint16_t(offsetof(CompactVertex, uv)), uint8_t(SCE_GXM_ATTRIBUTE_FORMAT_F32), 2, uint16_t(resource(program, "a_uv"))}};
+        const SceGxmVertexStream stream{sizeof(CompactVertex), uint16_t(SCE_GXM_INDEX_SOURCE_INDEX_32BIT)};
+        quad_vertex_ = d.vertex_program(qv, attrs, 2, &stream, 1);
+        SceGxmBlendInfo opaque{};
+        opaque.colorMask = SCE_GXM_COLOR_MASK_ALL;
+        opaque.colorFunc = opaque.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+        opaque.colorSrc = opaque.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
+        opaque.colorDst = opaque.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+        resample_fragment_ = d.fragment_program(rf, qv, &opaque);
+    }
+    return true;
+}
+
+bool Gpu3D::resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, const float (&u)[20], SDL_GPUBuffer* quad_vb,
+                     SDL_GPUBuffer* quad_ib) {
+    if (!quad_vertex_ || !resample_fragment_ || !src || !dst || !dst->surface.target || !quad_vb || !quad_ib) return false;
+    Device& d = device();
+    void* uniforms = d.frame_alloc(sizeof u, 16);
+    if (!uniforms) return false;
+    std::memcpy(uniforms, u, sizeof u);
+    begin_scene(dst, w, h);
+    SceGxmContext* ctx = d.context();
+    sceGxmSetVertexProgram(ctx, quad_vertex_);
+    sceGxmSetFragmentProgram(ctx, resample_fragment_);
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetFrontDepthBias(ctx, 0, 0);
+    sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
+    SceGxmTexture t = src->gxm;
+    sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmSetFragmentTexture(ctx, 0, &t);
+    sceGxmSetFragmentUniformBuffer(ctx, 0, uniforms);
+    sceGxmSetVertexStream(ctx, 0, quad_vb->data);
+    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, quad_ib->data, 6);
+    end_scene();
+    src->last_frame = quad_vb->last_frame = quad_ib->last_frame = d.frame();
     return true;
 }
 

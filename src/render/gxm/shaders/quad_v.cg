@@ -1,0 +1,6 @@
+// View3D's quad over the target (render/view3d_shared.cpp's: clip space already), its texture coordinates as they are.
+void main(float3 a_pos, float2 a_uv, out float4 o_position : POSITION, out float2 v_uv : TEXCOORD0)
+{
+    o_position = float4(a_pos.xy, 0.0, 1.0);
+    v_uv = a_uv;
+}

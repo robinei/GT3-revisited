@@ -101,6 +101,10 @@ public:
     SDL_GPUTexture* create_sampled(unsigned w, unsigned h);
     // A sampled cube of `cube`'s size and layout, its memory its own (View3D's copy for Vita3K).
     SDL_GPUTexture* create_cube_copy(const SDL_GPUTexture& cube);
+    // One scene over dst's w x h: View3D's quad (`quad_vb`, `quad_ib`: 32-bit) drawn with resample_f.cg from `src`
+    // (linear, clamped), its uniforms `u` (ResampleUniforms: 5 float4), replacing what was there.
+    bool resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, const float (&u)[20], SDL_GPUBuffer* quad_vb,
+                  SDL_GPUBuffer* quad_ib);
     // `t`'s texels (width x height RGBA8) in the format they fit (P4, P8, else RGBA8; render/gxm/texture_pack.h), with
     // mip levels when `mipmaps` and its sides are powers of two: `levels` (1 .. n, the desktop's prepared ones) or made
     // here. The texture moves to new memory when its size changes, or when a frame in flight draws with it and `cycle`.
@@ -133,6 +137,8 @@ private:
     SceGxmShaderPatcherId fragment_ids_[17] = {}; // by FragmentStage
     std::unordered_map<u64, SDL_GPUGraphicsPipeline*> pipelines_;
     SceGxmVertexProgram* vertex_programs_[5][2] = {}; // by VertexStage, for 16-bit and 32-bit indices
+    SceGxmVertexProgram* quad_vertex_ = nullptr;
+    SceGxmFragmentProgram* resample_fragment_ = nullptr;
     void* alloc(size_t bytes, size_t align, Pool*& pool, bool video_first);
     SDL_GPUGraphicsPipeline* make_pipeline(const PipelineKey& key);
 };

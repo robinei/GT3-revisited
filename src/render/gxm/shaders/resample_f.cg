@@ -1,0 +1,37 @@
+// View3D::blur_to's passes (render/gxm/view3d_gxm.cpp): model.frag's RESAMPLE taps (dof_sample) without its masks,
+// edges or sRGB transfer. The mean of taps.x x taps.y bilinear taps taps.zw apart around v_uv x xform.xy + xform.zw,
+// each clamped to clamp_uv, weighted by a Gaussian (shape.xy > 0: its spread in taps), a tent (< 0: nothing at -shape
+// taps out) or equally; shape.z > 0: each tap less it, held to 0; the mean times tint.rgb, at alpha tint.a.
+struct ResampleUniforms {
+    float4 xform;
+    float4 clamp_uv;
+    float4 taps;
+    float4 shape;
+    float4 tint;
+};
+
+float weight(float k, float s) {
+    return s > 0.0 ? exp(-0.5 * k * k / (s * s)) : s < 0.0 ? max(1.0 + abs(k) / s, 0.0) : 1.0;
+}
+
+float4 main(float2 v_uv : TEXCOORD0, uniform ResampleUniforms u : BUFFER[0], uniform sampler2D u_tex : TEXUNIT0) : COLOR
+{
+    float2 uv = v_uv * u.xform.xy + u.xform.zw;
+    float2 n = max(u.taps.xy, float2(1.0, 1.0));
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float total = 0.0;
+    for (float j = 0.0; j < 15.0; j += 1.0) {
+        if (j >= n.y) break;
+        for (float i = 0.0; i < 15.0; i += 1.0) {
+            if (i >= n.x) break;
+            float2 k = float2(i, j) - 0.5 * (n - float2(1.0, 1.0));
+            float w = weight(k.x, u.shape.x) * weight(k.y, u.shape.y);
+            float2 t = clamp(uv + k * u.taps.zw, u.clamp_uv.xy, u.clamp_uv.zw);
+            float3 c = tex2D<float4>(u_tex, t).rgb;
+            if (u.shape.z > 0.0) c = max(c - float3(u.shape.z, u.shape.z, u.shape.z), float3(0.0, 0.0, 0.0));
+            sum += w * c;
+            total += w;
+        }
+    }
+    return float4(sum / total * u.tint.rgb, u.tint.a);
+}

@@ -136,8 +136,41 @@ bool View3D::draw_to(SDL_GPUTexture* target, int w, int h, const Mat4& view, con
     return ok;
 }
 
-bool View3D::blur_to(SDL_GPUTexture*, int, int, SDL_GPUTexture*, SDL_GPUTexture*, int, int, int, float, SDL_GPUCommandBuffer*) {
-    return false;
+// As the desktop's: a box downsample into `dst` when the sizes differ, then the separable blur through `tmp` into `dst`,
+// each pass a scene (render/gxm/shaders/resample_f.cg).
+bool View3D::blur_to(SDL_GPUTexture* src, int sw, int sh, SDL_GPUTexture* tmp, SDL_GPUTexture* dst, int dw, int dh, int taps, float sigma,
+                     SDL_GPUCommandBuffer*) {
+    if (!src || !tmp || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || !ensure_quad()) return false;
+    gxm::Gpu3D& g = gpu3d();
+    // ResampleUniforms for the w x h corner of a cap_w x cap_h texture, clamped half a texel in (Resample::corner).
+    auto corner = [](float (&u)[20], float w, float h, float cap_w, float cap_h) {
+        std::fill(std::begin(u), std::end(u), 0.0f);
+        u[0] = w / cap_w, u[1] = h / cap_h;
+        u[4] = 0.5f / cap_w, u[5] = 0.5f / cap_h, u[6] = (w - 0.5f) / cap_w, u[7] = (h - 0.5f) / cap_h;
+        u[8] = u[9] = 1.0f;
+        u[16] = u[17] = u[18] = u[19] = 1.0f;
+    };
+    float u[20];
+    SDL_GPUTexture* h_src = src;
+    if (sw != dw || sh != dh) {
+        const int nx = std::clamp(int(std::ceil(float(sw) / float(dw) * 0.5f)), 1, 8);
+        const int ny = std::clamp(int(std::ceil(float(sh) / float(dh) * 0.5f)), 1, 8);
+        corner(u, float(sw), float(sh), float(src->width), float(src->height));
+        u[8] = float(nx), u[9] = float(ny), u[10] = 1.0f / float(dw * nx) * u[0], u[11] = 1.0f / float(dh * ny) * u[1];
+        if (!g.resample(src, dst, dw, dh, u, quad_vb_, quad_ib_)) return false;
+        h_src = dst;
+    }
+    const float n = float(std::clamp(taps, 1, 15));
+    for (int pass = 0; pass < 2; ++pass) {
+        SDL_GPUTexture* from = pass == 0 ? h_src : tmp;
+        SDL_GPUTexture* to = pass == 0 ? tmp : dst;
+        corner(u, float(dw), float(dh), float(from->width), float(from->height));
+        u[8 + pass] = n;
+        u[10 + pass] = pass == 0 ? 1.0f / float(from->width) : 1.0f / float(from->height);
+        u[12 + pass] = sigma;
+        if (!g.resample(from, to, dw, dh, u, quad_vb_, quad_ib_)) return false;
+    }
+    return true;
 }
 
 bool View3D::ensure_cube(int size) {
