@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <string>
 
 namespace gt3r::render::gxm {
 
@@ -177,6 +179,10 @@ std::string pools_usage() {
 
 bool Device::create(const DeviceOptions& options) {
     options_ = options;
+    if (const char* e = std::getenv("GT3R_GXM_SERIAL"); e && *e == '1') {
+        serial_ = true;
+        LOG_INFO("gxm: GT3R_GXM_SERIAL, the CPU waits for each scene (a measurement of the GPU's time)");
+    }
     const unsigned w = options.width, h = options.height;
 
     SceGxmInitializeParams init{};
@@ -348,8 +354,17 @@ void Device::begin_scene(const Surface* surface) {
 
 void Device::end_scene() {
     if (!in_scene_) return;
+    const uint64_t t = serial_ ? now_us() : 0;
     sceGxmEndScene(context_, nullptr, nullptr);
     in_scene_ = false;
+    if (serial_) serial_wait(t);
+}
+
+// GT3R_GXM_SERIAL: the scene just ended waited for, the GPU idle before it, so the wait is its GPU time.
+void Device::serial_wait(uint64_t t) {
+    sceGxmFinish(context_);
+    const unsigned k = std::min<unsigned>(scenes_ - 1, std::size(timing_.scene_gpu_us) - 1);
+    timing_.scene_gpu_us[k] += now_us() - t;
 }
 
 unsigned Device::back_buffer_stride() const { return unsigned(align_up(options_.width, 64)); }
@@ -394,6 +409,19 @@ void Device::log_timing(uint64_t now) {
              t.scenes_max, t.ring_peak / 1024, options_.frame_ring / 1024,
              t.ring_full ? (", " + std::to_string(t.ring_full) + " allocations refused").c_str() : "", double(t.draws_2d) / n,
              double(t.vertices_2d) / n, double(t.textures_made) / n, double(t.texture_bytes) / 1024.0 / n);
+    if (serial_) {
+        std::string line;
+        double sum = 0;
+        char b[32];
+        for (unsigned k = 0; k < std::size(t.scene_gpu_us); ++k) {
+            const double ms = double(t.scene_gpu_us[k]) / 1e3 / n;
+            if (ms <= 0) continue;
+            sum += ms;
+            std::snprintf(b, sizeof b, " %u: %.2f", k + 1, ms);
+            line += b;
+        }
+        LOG_INFO("GPU time (GT3R_GXM_SERIAL) ms a frame: %.2f in all; by scene%s", sum, line.c_str());
+    }
     if (timing_hook_) timing_hook_(t.frames);
     timing_ = {};
     timing_.start_us = now;
@@ -429,8 +457,10 @@ void Device::end_frame() {
     const unsigned slice = unsigned(frame_ % kDisplayBuffers);
     SceGxmNotification done{&fence_[slice], uint32_t(frame_ + 1)};
     fence_value_[slice] = done.value;
+    const uint64_t ended = serial_ ? now_us() : 0;
     sceGxmEndScene(context_, nullptr, &done);
     in_scene_ = false;
+    if (serial_) serial_wait(ended);
     sceGxmPadHeartbeat(&surfaces_[back_], syncs_[back_]);
     const uint64_t t = now_us();
     const SwapData swap{display_[back_].base, options_.width, options_.height, align_up(options_.width, 64), t};

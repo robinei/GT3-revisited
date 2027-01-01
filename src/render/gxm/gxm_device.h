@@ -127,6 +127,8 @@ public:
         uint64_t start_us = 0;
         // The 2D renderer's (Renderer2D): its draws and vertices, textures made and the bytes written into textures.
         uint64_t draws_2d = 0, vertices_2d = 0, textures_made = 0, texture_bytes = 0;
+        // GT3R_GXM_SERIAL=1 (a measurement: the CPU waits for each scene): each scene's GPU time by its place in the frame.
+        uint64_t scene_gpu_us[12] = {};
     };
     Timing& timing() { return timing_; }
     // Called after each "GPU:" line with the period's frames: the 3D's own counts (Gpu3D::log_counts).
@@ -134,7 +136,9 @@ public:
 
 private:
     void log_timing(uint64_t now_us);
+    void serial_wait(uint64_t ended_us);
     Timing timing_;
+    bool serial_ = false; // GT3R_GXM_SERIAL
     void (*timing_hook_)(uint64_t frames) = nullptr;
     DeviceOptions options_;
     SceGxmContext* context_ = nullptr;
