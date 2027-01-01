@@ -1,0 +1,103 @@
+#include "render/gxm/texture_pack.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace gt3r::render::gxm {
+
+namespace {
+u32 hash(u32 v) { return (v * 0x9E3779B1u) >> 22; } // 10 bits: keys_'s slots
+} // namespace
+
+int Palette::find(u32 rgba) const {
+    for (u32 s = hash(rgba);; s = (s + 1) & 1023u) {
+        if (!slots_[s]) return -1;
+        if (keys_[s] == rgba) return slots_[s] - 1;
+    }
+}
+
+bool Palette::build(const u32* rgba, size_t n, unsigned cap) {
+    count_ = 0;
+    std::memset(slots_, 0, sizeof slots_);
+    u32 last = 0;
+    bool have_last = false;
+    for (size_t i = 0; i < n; ++i) {
+        const u32 c = rgba[i];
+        if (have_last && c == last) continue; // (runs of one colour: most texels)
+        last = c, have_last = true;
+        u32 s = hash(c);
+        while (slots_[s] && keys_[s] != c) s = (s + 1) & 1023u;
+        if (slots_[s]) continue;
+        if (count_ == cap) return false;
+        keys_[s] = c;
+        slots_[s] = u16(count_ + 1);
+        colors_[count_++] = c;
+    }
+    return true;
+}
+
+u8 Palette::index(u32 rgba) const {
+    const int own = find(rgba);
+    if (own >= 0) return u8(own);
+    unsigned best = 0;
+    u32 best_d = ~0u;
+    for (unsigned i = 0; i < count_; ++i) {
+        const u32 p = colors_[i];
+        u32 d = 0;
+        for (int k = 0; k < 32; k += 8) {
+            const int e = int((rgba >> k) & 0xFF) - int((p >> k) & 0xFF);
+            d += u32(e * e);
+        }
+        if (d < best_d) best_d = d, best = i;
+    }
+    return u8(best);
+}
+
+TextureLayout texture_layout(u32 w, u32 h, unsigned bits, unsigned levels) {
+    TextureLayout l;
+    l.bits = bits;
+    l.swizzled = power_of_two(w) && power_of_two(h);
+    if (!l.swizzled) {
+        l.levels = 1;
+        l.stride = (w + 7u) & ~7u;
+        l.bytes = (size_t(l.stride) * h * bits + 7) / 8;
+        return l;
+    }
+    l.levels = std::clamp(levels, 1u, 16u);
+    l.stride = w;
+    size_t at = 0;
+    for (unsigned k = 0; k < l.levels; ++k) {
+        l.offsets[k] = at;
+        at += (size_t(std::max(w >> k, 1u)) * std::max(h >> k, 1u) * bits + 7) / 8;
+    }
+    l.bytes = (at + 3) & ~size_t(3);
+    return l;
+}
+
+void pack_level(const TextureLayout& layout, const u32* rgba, u32 lw, u32 lh, const Palette* palette, u8* dst) {
+    const unsigned bits = layout.bits;
+    if (!layout.swizzled) {
+        const size_t row = (size_t(layout.stride) * bits + 7) / 8;
+        for (u32 y = 0; y < lh; ++y) {
+            u8* out = dst + row * y;
+            const u32* in = rgba + size_t(y) * lw;
+            if (bits == 32) std::memcpy(out, in, size_t(lw) * 4);
+            else if (bits == 8) for (u32 x = 0; x < lw; ++x) out[x] = palette->index(in[x]);
+            else {
+                std::memset(out, 0, row);
+                for (u32 x = 0; x < lw; ++x) out[x / 2] |= u8(palette->index(in[x]) << (x % 2 * 4));
+            }
+        }
+        return;
+    }
+    if (bits == 4) std::memset(dst, 0, (size_t(lw) * lh + 1) / 2);
+    for (u32 y = 0; y < lh; ++y)
+        for (u32 x = 0; x < lw; ++x) {
+            const u32 at = swizzled_index(x, y, lw, lh), c = rgba[size_t(y) * lw + x];
+            if (bits == 32) std::memcpy(dst + size_t(at) * 4, &c, 4);
+            else if (bits == 8) dst[at] = palette->index(c);
+            else dst[at / 2] |= u8(palette->index(c) << (at % 2 * 4));
+        }
+}
+
+} // namespace gt3r::render::gxm
