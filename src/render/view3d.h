@@ -690,6 +690,9 @@ private:
     // False when nothing could be uploaded (the static draws then keep every triangle).
     bool upload_clipped(SDL_GPUCommandBuffer* cmd, const Mat4& view, const Mat4& proj, const Vec3& eye,
                         const std::vector<DrawItem>& items, const DrawOptions& o);
+    // Its search, on the CPU: clip_corners_, clip_tris_ and clipped_ (view3d_shared.cpp).
+    void find_clipped(const Mat4& view, const Mat4& proj, const Vec3& eye, const std::vector<DrawItem>& items,
+                      const DrawOptions& opt);
     struct ClipRange {
         u32 first = 0, count = 0;
     };
