@@ -2,6 +2,7 @@
 
 #include "base/log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <utility>
 
@@ -17,6 +18,9 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#elif defined(__vita__)
+#include <malloc.h>
+#include <psp2/kernel/sysmem.h>
 #elif defined(__linux__)
 #include <unistd.h>
 #if !defined(__ANDROID__)
@@ -109,6 +113,8 @@ std::uint64_t resident_bytes() {
     mach_task_basic_info info{};
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) return info.resident_size;
+#elif defined(__vita__)
+    return std::uint64_t(mallinfo().uordblks); // (the heap in use: the Vita's memory has no paging)
 #elif defined(__linux__)
     if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
         unsigned long pages = 0, resident = 0;
@@ -148,6 +154,13 @@ std::string usage() {
     size_t size = sizeof(total);
     if (sysctlbyname("hw.memsize", &total, &size, nullptr, 0) == 0) text += ", system RAM " + mib(total);
     gpu = metal_usage();
+#elif defined(__vita__)
+    text += " in the heap (" + mib(std::uint64_t(mallinfo().arena)) + " of it taken)";
+    SceKernelFreeMemorySizeInfo free_info{};
+    free_info.size = sizeof free_info;
+    if (sceKernelGetFreeMemorySize(&free_info) >= 0)
+        text += ", free " + mib(std::uint64_t(std::max(free_info.size_user, 0))) + " main and " +
+                mib(std::uint64_t(std::max(free_info.size_cdram, 0))) + " video";
 #elif defined(__linux__)
     if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
