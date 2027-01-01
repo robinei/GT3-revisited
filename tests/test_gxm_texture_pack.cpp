@@ -21,6 +21,9 @@ TEST(gxm_palette_keeps_the_colours_or_refuses) {
     CHECK(p.build(two, 2, 16));
     CHECK(p.index(0xF00000F0u) == 0); // nearest: the red-ish mean to red
     CHECK(p.index(0xFFF00010u) == 1);
+    const u32 cut[] = {0xFF000000u, 0x00FFFFFFu}; // opaque black, transparent white
+    CHECK(p.build(cut, 2, 16));
+    CHECK(p.index(0x70404040u) == 1); // a mean at the edge, less than half covered: transparent, not opaque black
 }
 
 TEST(gxm_swizzle_follows_morton_order_over_squares) {

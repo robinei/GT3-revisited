@@ -18,7 +18,8 @@ public:
     bool build(const u32* rgba, size_t n, unsigned cap);
     unsigned size() const { return count_; }
     const u32* colors() const { return colors_; }
-    // The colour's index: its own when in the palette, else the nearest (RGBA distance; for a level's means).
+    // The colour's index: its own when in the palette, else the nearest (RGBA distance, alpha weighing most; for a
+    // level's means).
     u8 index(u32 rgba) const;
 
 private:

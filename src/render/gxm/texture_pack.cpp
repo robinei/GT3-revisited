@@ -43,10 +43,12 @@ u8 Palette::index(u32 rgba) const {
     u32 best_d = ~0u;
     for (unsigned i = 0; i < count_; ++i) {
         const u32 p = colors_[i];
+        // Alpha weighs 16 times a colour channel: a mean at a cut-out's edge keeps the side of the alpha test it is on
+        // (an opaque entry for a half-covered texel drew a dark fringe round alpha-tested tyres).
         u32 d = 0;
         for (int k = 0; k < 32; k += 8) {
             const int e = int((rgba >> k) & 0xFF) - int((p >> k) & 0xFF);
-            d += u32(e * e);
+            d += u32(e * e) * (k == 24 ? 16u : 1u);
         }
         if (d < best_d) best_d = d, best = i;
     }
