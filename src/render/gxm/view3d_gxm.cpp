@@ -328,6 +328,13 @@ SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawI
     g.set_env_sphere(false);
     g.set_scene_kind(gxm::Gpu3D::kEnvCube);
     guard_on_ = false, hdr_active_ = false, osp_pass_ = 0, one_sample_pass_ = false;
+    // GT3R_GXM_CUBE_FACES=<mask> (through args.txt's --env; a measurement): only these of the six faces are drawn, the
+    // others left as they were, so the frame's time against the whole cube's is what a face's scene costs.
+    static const unsigned face_mask = [] {
+        const char* e = std::getenv("GT3R_GXM_CUBE_FACES");
+        return e && *e ? unsigned(std::strtoul(e, nullptr, 0)) & 0x3Fu : 0x3Fu;
+    }();
+    faces &= face_mask;
     for (int f = 0; f < 6; ++f) {
         if (!(faces & (1u << f))) continue;
         g.begin_scene(cube_, size, size, f);

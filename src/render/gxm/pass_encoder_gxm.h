@@ -108,6 +108,40 @@ inline u32 fragment(const FragmentUniforms& u, float tex_w, float tex_h, bool& h
     return has_region ? kFragmentRegionBytes : kFragmentBytes;
 }
 
+// model_frag_i_wheel's block: Fragment's first four rows, then the spin blur's (model_intent_f.cg's WHEEL).
+struct FragmentWheel {
+    float fog[4], scale[4], offs[4], test[4];
+    float taps[8][4], blur[4];
+};
+
+// Whether the Model stage's draw with these uniforms, in a pipeline that writes no colour, is model_frag_i_mask's: the
+// texel's alpha times the vertex's against the alpha test, DrawItem::fade and the far plane, as model_f.cg's shade()
+// tests them after its special passes (params.w: a flat colour, the sheen, a reflection, a sphere map, the haze's copy).
+inline bool mask_draw(const FragmentUniforms& u) { return u.params[3] < 0.5f; }
+
+// Whether the Fx stage's draw is model_frag_i_wheel's: a wheel face's spin blur (DrawItem::wheel_blur 2) or an
+// untextured primitive of its item (wheel_blur.x 0: the white texture), unlit or lit per vertex by a GT3 material, with
+// none of the special passes, the GS's filter (output.z) or the gradient's environment (params.z, lit draws only).
+inline bool wheel_draw(const FragmentUniforms& u) {
+    const bool unlit = u.params[1] > 0.5f;
+    return u.params[3] < 0.5f && u.output[2] < 0.5f && (u.wheel_blur[0] > 1.5f || u.wheel_blur[0] < 0.5f) &&
+           (unlit || (u.mat_ambient[3] > 0.5f && u.params[2] == 0.0f));
+}
+
+// model_frag_i_wheel's block of a draw wheel_draw allows: `f` its Fragment (fragment() below), and the sixteen copies'
+// turns, every sum of a subset of wheel_steps' four angles (model_f.cg's rim_turn), as cosines and sines.
+inline void wheel(const FragmentUniforms& u, const Fragment& f, FragmentWheel& o) {
+    std::memcpy(&o, &f, kFragmentBytes);
+    const bool blurred = u.wheel_blur[0] > 1.5f;
+    for (int k = 0; k < 16; ++k) {
+        float a = 0.0f;
+        for (int b = 0; b < 4; ++b)
+            if (blurred && (k >> b & 1)) a += u.wheel_steps[b];
+        o.taps[k / 2][2 * (k & 1)] = std::cos(a), o.taps[k / 2][2 * (k & 1) + 1] = std::sin(a);
+    }
+    o.blur[0] = blurred ? u.wheel_blur[1] : 0.0f, o.blur[1] = o.blur[2] = o.blur[3] = 0.0f;
+}
+
 // model_v.cg's IntentLights: GT3's lights (VertexLighting::eye_dir.w 1) as model_vert_i_lights sums them, a row a
 // component with the four lights across.
 struct Lights {
@@ -265,23 +299,48 @@ public:
         if (!pipe_ || !vertices_ || !indices_ || !vertices_->data || !indices_->data || instances != 1 || null_) return;
         SceGxmVertexProgram* vp = index32_ ? pipe_->vertex32 : pipe_->vertex16;
         unsigned vertex_slot = pipe_->vertex_slot, fragment_slot = pipe_->fragment_slot;
-        // The Fast stage (with the intent programs, every stage they draw) without the lighting programs this draw does
-        // not run (model_v.cg: LIT_NONE, LIT_LIGHTS), once the scene's lighting block is known.
-        if (lit_mode_ >= 0.0f && lit_mode_ < 1.5f) {
-            const int k = lit_mode_ < 0.5f ? 0 : flat_ ? 2 : 1;
-            if (SceGxmVertexProgram* lean = pipe_->lean[k][index32_ ? 1 : 0]) vp = lean, vertex_slot = pipe_->lean_slot[k];
+        SceGxmFragmentProgram* fp = pipe_->fragment;
+        const int w = index32_ ? 1 : 0;
+        const int lit = lit_mode_ >= 0.0f && lit_mode_ < 1.5f ? (lit_mode_ < 0.5f ? 0 : flat_ ? 2 : 1) : -1;
+        if (const SDL_GPUGraphicsPipeline::Alt& a = pipe_->alt; alt_draw(a.kind)) {
+            // The Model and Fx stages' draws that have intent programs: those, with the intent vertex program of the
+            // draw's lighting.
+            vp = lit >= 0 ? a.lean[lit][w] : a.vertex[w];
+            vertex_slot = lit >= 0 ? a.lean_slot[lit] : a.vertex_slot;
+            fp = a.fragment, fragment_slot = a.fragment_slot;
+            if (a.kind == 2) {
+                // (The spin blur's block, once for the uniforms pushed. Its first four rows are the other programs':
+                // only a later draw with a texture region needs its own again, which the size of -1 asks for.)
+                if (!wheel_pushed_) {
+                    gxm_intent::Fragment f;
+                    bool region = false;
+                    gxm_intent::fragment(fu_, tex_w_, tex_h_, region, f);
+                    gxm_intent::FragmentWheel fw;
+                    gxm_intent::wheel(fu_, f, fw);
+                    if (const void* m = uniforms(&fw, sizeof fw)) sceGxmSetFragmentUniformBuffer(ctx_, 1, m);
+                    wheel_pushed_ = true, intent_w_ = intent_h_ = -1.0f;
+                }
+            } else if (region_) {
+                fp = a.fragment_region, fragment_slot = a.region_slot;
+                if (tex_w_ != intent_w_ || tex_h_ != intent_h_) push_intent();
+            }
+        } else {
+            // The Fast stage (with the intent programs, every stage they draw) without the lighting programs this draw
+            // does not run (model_v.cg: LIT_NONE, LIT_LIGHTS), once the scene's lighting block is known.
+            if (lit >= 0)
+                if (SceGxmVertexProgram* lean = pipe_->lean[lit][w]) vp = lean, vertex_slot = pipe_->lean_slot[lit];
+            // The intent Plain and Opaque stages' program for a texture region, where the draw has one: its bounds are
+            // in texels of the texture bound now.
+            if (pipe_->fragment_region && full_ && region_) {
+                fp = pipe_->fragment_region, fragment_slot = pipe_->region_slot;
+                if (tex_w_ != intent_w_ || tex_h_ != intent_h_) push_intent();
+            }
         }
         // (The stream again with another program: its streams are the program's.)
         if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp, stream_ = nullptr;
-        // The intent Plain and Opaque stages' program for a texture region, where the draw has one: its bounds are in
-        // texels of the texture bound now.
-        SceGxmFragmentProgram* fp = pipe_->fragment;
-        if (pipe_->fragment_region && full_ && region_) {
-            fp = pipe_->fragment_region, fragment_slot = pipe_->region_slot;
-            if (tex_w_ != intent_w_ || tex_h_ != intent_h_) push_intent();
-        }
         if (fp != fragment_) sceGxmSetFragmentProgram(ctx_, fp), fragment_ = fp;
         gpu_.count_draw(vertex_slot, fragment_slot, count / 3);
+        if (gpu_.skipped(fragment_slot)) return;
         const size_t stride = vertices_->vertices ? sizeof(gxm::CompactVertex) : 0;
         const u8* const stream = static_cast<const u8*>(vertices_->data) + ptrdiff_t(vertex_offset) * ptrdiff_t(stride);
         if (stream != stream_) sceGxmSetVertexStream(ctx_, 0, stream), stream_ = stream;
@@ -298,11 +357,16 @@ private:
         std::memcpy(m, data, size);
         return m;
     }
+    // Whether this draw takes its pipeline's Alt programs of `kind` (SDL_GPUGraphicsPipeline::Alt): the fragment block
+    // is FragmentUniforms, and says it is a draw they reproduce.
+    bool alt_draw(unsigned kind) const {
+        return kind && full_ && (kind == 1 ? gxm_intent::mask_draw(fu_) : gxm_intent::wheel_draw(fu_));
+    }
     // The intent programs' block of fu_ (FragmentUniforms as last pushed), for the texture bound.
     void push_intent() {
         gxm_intent::Fragment f;
         const u32 bytes = gxm_intent::fragment(fu_, tex_w_, tex_h_, region_, f);
-        intent_w_ = tex_w_, intent_h_ = tex_h_;
+        intent_w_ = tex_w_, intent_h_ = tex_h_, wheel_pushed_ = false;
         if (const void* m = uniforms(&f, bytes)) sceGxmSetFragmentUniformBuffer(ctx_, 1, m);
     }
     gxm::Gpu3D& gpu_;
@@ -341,6 +405,7 @@ private:
     // specular term.
     gxm_intent::FragmentUniforms fu_{};
     bool full_ = false, region_ = false, flat_ = false;
+    bool wheel_pushed_ = false; // the intent block is model_frag_i_wheel's (draw), not push_intent's
     float tex_w_ = 1, tex_h_ = 1, intent_w_ = 0, intent_h_ = 0;
     float lit_mode_ = -1.0f; // VertexLighting::eye_dir.w as last pushed (none yet: the stage's whole program)
     SDL_GPUBuffer* vertices_ = nullptr;

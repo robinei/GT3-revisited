@@ -22,10 +22,13 @@
 #include "render/gxm/shaders/generated/model_frag_i_fade_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_fade_uvr_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_filter_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_mask_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_mask_uvr_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_opaque_uvr_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_test_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_test_uvr_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_wheel_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
@@ -159,6 +162,13 @@ SceGxmStencilOp gxm_stencil_op(SDL_GPUStencilOp op) {
 
 } // namespace
 
+namespace {
+const char* const kFragmentNames[] = {
+        "model", "plain", "opaque", "fast", "fast_opaque", "fast_uvr", "fast_uvr_opaque", "post", "env", "copy", "resample", "half", "fx",
+        "filter", "no_color", "alpha_fill", "alpha_zero", "env_cube", "i_opaque", "i_opaque_uvr", "i_test", "i_test_uvr", "i_fade",
+        "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere", "i_mask", "i_mask_uvr", "i_wheel"};
+} // namespace
+
 bool Gpu3D::create(Renderer2D* r2d) {
     if (r2d_) return true;
     r2d_ = r2d;
@@ -192,6 +202,12 @@ bool Gpu3D::create(Renderer2D* r2d) {
         return e && *e == value;
     };
     intent_ = !env_is("GT3R_GXM_EXACT", '1');
+    if (const char* e = std::getenv("GT3R_GXM_SKIP"); e && *e) {
+        const std::string list = std::string(",") + e + ",";
+        for (unsigned k = 0; k < std::size(kFragmentNames); ++k)
+            if (list.find(std::string(",") + kFragmentNames[k] + ",") != std::string::npos) skip_ |= uint64_t(1) << k;
+        LOG_INFO("gxm 3D: GT3R_GXM_SKIP=%s leaves out those programs' draws (a measurement)", e);
+    }
     trilinear_ = !env_is("GT3R_GXM_TRILINEAR", '0');
     if (intent_) {
         vertex_ids_[kIntentVertex] = d.register_program(shaders::model_vert_i_gxp);
@@ -208,6 +224,9 @@ bool Gpu3D::create(Renderer2D* r2d) {
         intent_fragment_ids_[kIntentFilter] = d.register_program(shaders::model_frag_i_filter_gxp);
         intent_fragment_ids_[kIntentEnvCube] = d.register_program(shaders::model_frag_i_env_cube_gxp);
         intent_fragment_ids_[kIntentEnvSphere] = d.register_program(shaders::model_frag_i_env_sphere_gxp);
+        intent_fragment_ids_[kIntentMask] = d.register_program(shaders::model_frag_i_mask_gxp);
+        intent_fragment_ids_[kIntentMaskUvr] = d.register_program(shaders::model_frag_i_mask_uvr_gxp);
+        intent_fragment_ids_[kIntentWheel] = d.register_program(shaders::model_frag_i_wheel_gxp);
         for (int s = kIntentVertex; s < kVertexPrograms; ++s) intent_ = intent_ && vertex_ids_[s];
         for (int s = kIntentOpaque; s < kFragmentPrograms; ++s) intent_ = intent_ && intent_fragment_ids_[s];
         if (!intent_) LOG_WARN("gxm 3D: the intent shaders did not register: the exact ones draw");
@@ -340,7 +359,8 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     // region (the Plain and Opaque stages: the pass encoder picks), the vertex program whose varyings they read, and
     // whether the draws take the lean vertex programs by their lighting. The other stages (the full model_frag, the wheel
     // blurs' FX, the depth and alpha programs, a reflection read from the gradient or a sphere map, the guard band's
-    // pieces) keep the exact pair.
+    // pieces) keep the exact pair; of those, the Model stage's pipelines that write no colour and the Fx stage's have
+    // intent programs for the draws that can take them (SDL_GPUGraphicsPipeline::Alt, below).
     int ivs = -1, ifs = -1, ifs_region = -1;
     bool lean = st.vertex == VertexStage::Fast;
     if (intent_ && (st.vertex == VertexStage::Fast || st.vertex == VertexStage::Model)) {
@@ -410,6 +430,28 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
                  static_cast<unsigned long long>(key.pack()));
         delete p;
         return nullptr;
+    }
+    // The intent programs for the draws of this stage that can take them (the pass encoder's alt_draw): the tests alone
+    // where the Model stage writes no colour, the spin blur in the Fx stage. Without them the exact pair draws all.
+    const int alt_kind = !intent_ || ifs >= 0 || st.vertex != VertexStage::Model ? 0
+                         : st.fragment == FragmentStage::Model && blend.colorMask == 0 ? 1
+                         : st.fragment == FragmentStage::Fx ? 2
+                                                            : 0;
+    if (alt_kind) {
+        SDL_GPUGraphicsPipeline::Alt& a = p->alt;
+        const SceGxmShaderPatcherId ivid = vertex_ids_[kIntentVertex];
+        const int afs = alt_kind == 1 ? int(kIntentMask) : int(kIntentWheel);
+        a.fragment = device().fragment_program(intent_fragment_ids_[afs], ivid, &blend);
+        if (alt_kind == 1) a.fragment_region = device().fragment_program(intent_fragment_ids_[kIntentMaskUvr], ivid, &blend);
+        a.fragment_slot = u8(afs), a.region_slot = u8(alt_kind == 1 ? int(kIntentMaskUvr) : afs);
+        a.vertex_slot = u8(kIntentVertex);
+        const int slots[3] = {kIntentUnlit, kIntentLights, kIntentLightsFlat};
+        for (int w = 0; w < 2; ++w) a.vertex[w] = vertex_programs_[kIntentVertex][w];
+        for (int k = 0; k < 3; ++k) {
+            a.lean_slot[k] = u8(slots[k]);
+            for (int w = 0; w < 2; ++w) a.lean[k][w] = vertex_programs_[slots[k]][w];
+        }
+        if (a.fragment && (alt_kind != 1 || a.fragment_region)) a.kind = u8(alt_kind);
     }
     p->primitive = st.lines ? SCE_GXM_PRIMITIVE_LINES : SCE_GXM_PRIMITIVE_TRIANGLES;
     // SDL_GPU's front faces are counter-clockwise with y up; the viewport turns y down (begin_scene).
@@ -729,15 +771,13 @@ bool Gpu3D::begin_display_scene(int w, int h) {
     return true;
 }
 
+
 // The period's counts, a line a kind of scene: "GPU 3D: main view, 1.0 scenes a frame (intent); fragment: i_opaque 412
 // draws 38.1k triangles, ...; vertex: ...", a frame's means, the programs in the order of their triangles.
 void Gpu3D::log_counts(uint64_t frames) {
     static const char* const kVertexNames[kVertexPrograms] = {"model", "clipped", "copy", "depth", "fast", "fast_unlit", "fast_lights",
                                                               "i", "i_unlit", "i_lights", "i_lights_flat", "i_env"};
-    static const char* const kFragmentNames[kFragmentPrograms] = {
-        "model", "plain", "opaque", "fast", "fast_opaque", "fast_uvr", "fast_uvr_opaque", "post", "env", "copy", "resample", "half", "fx",
-        "filter", "no_color", "alpha_fill", "alpha_zero", "env_cube", "i_opaque", "i_opaque_uvr", "i_test", "i_test_uvr", "i_fade",
-        "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere"};
+
     static const char* const kKinds[kSceneKinds] = {"main view", "env cube", "other targets"};
     const double n = double(frames ? frames : 1);
     auto list = [&](const u32* draws, const u32* triangles, const char* const* names, int count) {

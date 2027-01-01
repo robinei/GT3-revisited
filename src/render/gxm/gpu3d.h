@@ -70,6 +70,20 @@ struct SDL_GPUGraphicsPipeline {
     // The programs' numbers in Gpu3D's counts (Gpu3D::kVertexNames, kFragmentNames): the stage's vertex program and the
     // lean three, `fragment` and `fragment_region`.
     gt3r::u8 vertex_slot = 0, lean_slot[3] = {}, fragment_slot = 0, region_slot = 0;
+    // The intent programs of a stage whose draws only some of them can take (gxm::Gpu3D::make_pipeline): the pass encoder
+    // picks them where the draw's uniforms allow (its alt_draw), the stage's exact pair above otherwise.
+    //   kind 1 (the Model stage with no colour written: a depth-only pass with an alpha test, the stencil's full bit of
+    //   a frame alpha pass): model_frag_i_mask, and _mask_uvr for a draw with a texture region;
+    //   kind 2 (the Fx stage): model_frag_i_wheel, a wheel face's spin blur.
+    // Their vertex programs: model_vert_i and the lean three, as the other intent pipelines'.
+    struct Alt {
+        gt3r::u8 kind = 0;
+        SceGxmFragmentProgram* fragment = nullptr;
+        SceGxmFragmentProgram* fragment_region = nullptr;
+        SceGxmVertexProgram* vertex[2] = {};
+        SceGxmVertexProgram* lean[3][2] = {};
+        gt3r::u8 vertex_slot = 0, lean_slot[3] = {}, fragment_slot = 0, region_slot = 0;
+    } alt;
     SceGxmPrimitiveType primitive = SCE_GXM_PRIMITIVE_TRIANGLES;
     SceGxmCullMode cull = SCE_GXM_CULL_NONE;
     SceGxmDepthFunc depth_func = SCE_GXM_DEPTH_FUNC_ALWAYS;
@@ -158,7 +172,11 @@ public:
         ++c.vertex_draws[vertex_slot], c.vertex_triangles[vertex_slot] += triangles;
         ++c.fragment_draws[fragment_slot], c.fragment_triangles[fragment_slot] += triangles;
     }
+    uint64_t skip_ = 0;
     void log_counts(uint64_t frames);
+    // GT3R_GXM_SKIP=<names> (a measurement, through args.txt's --env): draws of the fragment programs named (the names in
+    // the GPU 3D lines, comma-separated) are left out.
+    bool skipped(unsigned fragment_slot) const { return skip_ >> fragment_slot & 1; }
 
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
     // `face` >= 0: that face of a cube target.
@@ -183,7 +201,7 @@ private:
     static constexpr int kVertexPrograms = 12;
     // The fragment programs' numbers in the counts: FragmentStage's, then model_frag_env_cube and the intent ones.
     enum : int { kFragEnvCube = 17, kIntentOpaque, kIntentOpaqueUvr, kIntentTest, kIntentTestUvr, kIntentFade, kIntentFadeUvr,
-                 kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kFragmentPrograms };
+                 kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kIntentMask, kIntentMaskUvr, kIntentWheel, kFragmentPrograms };
     SceGxmShaderPatcherId intent_fragment_ids_[kFragmentPrograms] = {}; // (kIntentOpaque and after)
     bool intent_ = false, trilinear_ = true;
     SceneKind scene_kind_ = kOtherTarget;

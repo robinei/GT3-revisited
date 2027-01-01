@@ -8,6 +8,11 @@
 //   model_frag_i_opaque_uvr, _test_uvr, _fade_uvr (with UVR): the same with a texture region (model_frag_fast_uvr and its
 //   kin; the Plain and Opaque stages' draws that have one, which the pass encoder picks by the draw's uniforms);
 //   model_frag_i_filter (FILTER): model_frag_filter, the wet road's blur and composite;
+//   model_frag_i_mask, _mask_uvr (FADE MASK): model_frag's draws that write no colour (a depth-only pass with an alpha
+//   test; the second draw of a frame alpha pass, which sets the stencil's full bit where the alpha is full): the tests
+//   alone;
+//   model_frag_i_wheel (FADE WHEEL): model_frag_fx's spin blur of a wheel's face (DrawItem::wheel_blur 2), the mean of
+//   the picture's sixteen turned copies, then as model_frag_i_fade;
 //   model_frag_i_env_cube (ENV): model_frag_env_cube, the car reflection read from the cube;
 //   model_frag_i_env_sphere (ENV SPHERE): the car reflection read from a sphere map (env_ground.w 3).
 //
@@ -30,6 +35,7 @@
 //   anisotropic taps: the Vita's samplers have none).
 // - DrawItem::fade's dither is a noise by the pixel, not the 4 x 4 ordered table: as many pixels drawn, another pattern.
 // - The reflection's direction and weight are computed per vertex (as GT3's VU does), not per pixel.
+// - The spin blur's sixteen angles are turned on the CPU (their cosines and sines are uniforms), not in every pixel.
 //
 // Uniform buffer 1: IntentFragment, what the draw's uniforms decide, which the pass encoder computes once a draw from the
 // block View3D pushes (FastFragmentUniforms or FragmentUniforms: render/gxm/pass_encoder_gxm.h, intent_fragment). psp2cgc
@@ -58,6 +64,11 @@ struct IntentFragment {
     float4 inset; // xy: the lower bound's inset a level's texel (0: an edge of the texture), zw: the upper's
     float4 size;  // xy: the texture's size in texels (0: the sampler reads the base level only)
 #endif
+#ifdef WHEEL
+    // The spin blur (model_f.cg's wheel_texture, kind 2): the picture's copies turned about its middle.
+    float4 taps[8]; // a copy's (cosine, sine), two a row
+    float4 blur;    // x: the mip level read
+#endif
 };
 uniform IntentFragment u : BUFFER[1];
 
@@ -75,6 +86,13 @@ half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEX
     float level = max(sqrt(max(dot(px, px), dot(py, py))), 0.5);
     float2 uv = clamp(v_uv, min(u.lo.xy + level * u.inset.xy, u.lo.zw), max(u.hi.xy - level * u.inset.zw, u.hi.zw));
     half4 t = tex2D<half4>(u_tex, uv, duv_dx, duv_dy);
+#elif defined(WHEEL)
+    float2 d = v_uv - float2(0.5, 0.5), e = float2(d.y, -d.x);
+    half4 t = half4(0.0, 0.0, 0.0, 0.0);
+#define TURNED(r) tex2Dlod<half4>(u_tex, float4(float2(0.5, 0.5) + float2(dot(d, r), dot(e, r)), 0.0, u.blur.x))
+#define ROW(k) t += TURNED(u.taps[k].xy) + TURNED(u.taps[k].zw);
+    ROW(0) ROW(1) ROW(2) ROW(3) ROW(4) ROW(5) ROW(6) ROW(7)
+    t *= 0.0625;
 #else
     half4 t = tex2D<half4>(u_tex, v_uv);
 #endif
@@ -92,10 +110,14 @@ half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEX
 #endif
     clip(test);
 #endif
+#ifdef MASK
+    return half4(0.0, 0.0, 0.0, 0.0); // (the pipeline writes no colour)
+#else
     half3 f = u.fog.rgb;
     half3 c = saturate(t.rgb * v_color.rgb);
     c = f + (c - f) * (half)(v_fog.x * u.fog.w + u.offs.z);
     return half4(c * (half3)u.scale.rgb - (half)u.offs.x, a * (half)u.scale.w + (half)u.offs.y);
+#endif
 }
 
 #else // ENV

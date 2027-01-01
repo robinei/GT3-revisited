@@ -43,6 +43,8 @@ MODELS = [("model_vert", "model_v.cg", []), ("model_vert_fast", "model_v.cg", ["
           ("model_frag_i_opaque", "model_intent_f.cg", ["NO_DISCARD"]), ("model_frag_i_opaque_uvr", "model_intent_f.cg", ["NO_DISCARD", "UVR"]),
           ("model_frag_i_test", "model_intent_f.cg", []), ("model_frag_i_test_uvr", "model_intent_f.cg", ["UVR"]),
           ("model_frag_i_fade", "model_intent_f.cg", ["FADE"]), ("model_frag_i_fade_uvr", "model_intent_f.cg", ["FADE", "UVR"]),
+          ("model_frag_i_mask", "model_intent_f.cg", ["FADE", "MASK"]), ("model_frag_i_mask_uvr", "model_intent_f.cg", ["FADE", "MASK", "UVR"]),
+          ("model_frag_i_wheel", "model_intent_f.cg", ["FADE", "WHEEL"]),
           ("model_frag_i_filter", "model_intent_f.cg", ["FILTER", "NO_DISCARD"]), ("model_frag_i_env_cube", "model_intent_f.cg", ["ENV"]),
           ("model_frag_i_env_sphere", "model_intent_f.cg", ["ENV", "SPHERE"])]
 # The model's sources that do not reproduce the GS's arithmetic: built with -fastprecision, as the small shaders.
