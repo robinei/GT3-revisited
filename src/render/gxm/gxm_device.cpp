@@ -47,6 +47,10 @@ void patcher_host_free(void*, void* p) { std::free(p); }
 // started alongside it).
 constexpr unsigned kFenceBase = 0;
 
+// The scenes a frame may begin on one render target (the display's, or one size of target texture): switching targets
+// mid-frame ends a scene and begins another.
+constexpr unsigned kScenesPerFrame = 8;
+
 SceKernelMemBlockType type_of(Pool::Kind kind) {
     return kind == Pool::Kind::Cdram ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE;
 }
@@ -163,7 +167,7 @@ bool Device::create(const DeviceOptions& options) {
     SceGxmRenderTargetParams rt{};
     rt.width = uint16_t(w);
     rt.height = uint16_t(h);
-    rt.scenesPerFrame = 1;
+    rt.scenesPerFrame = kScenesPerFrame;
     rt.multisampleMode = uint16_t(multisample());
     rt.driverMemBlock = -1;
     if (!ok(sceGxmCreateRenderTarget(&rt, &render_target_), "sceGxmCreateRenderTarget")) return render_target_ = nullptr, destroy(), false;
@@ -232,6 +236,12 @@ void Device::destroy() {
         sceGxmDisplayQueueFinish();
         sceGxmFinish(context_);
     }
+    for (auto& list : releases_) {
+        for (const Release& r : list) r.pool->release(r.p);
+        list.clear();
+    }
+    for (const Target& t : targets_) sceGxmDestroyRenderTarget(t.target);
+    targets_.clear();
     cdram_.destroy(), main_.destroy();
     free_block(ring_);
     if (patcher_) sceGxmShaderPatcherDestroy(patcher_), patcher_ = nullptr;
@@ -248,16 +258,75 @@ void Device::destroy() {
     sceGxmTerminate();
 }
 
-void Device::begin_frame() {
+void Device::begin_frame(bool begin_back) {
     // This slice's previous frame must be done before its memory is written again.
     const unsigned slice = unsigned(frame_ % kDisplayBuffers);
     if (fence_value_[slice]) {
         SceGxmNotification wait{&fence_[slice], fence_value_[slice]};
         sceGxmNotificationWait(&wait);
     }
+    for (const Release& r : releases_[slice]) r.pool->release(r.p);
+    releases_[slice].clear();
     ring_used_ = 0;
-    sceGxmBeginScene(context_, 0, render_target_, nullptr, nullptr, syncs_[back_], &surfaces_[back_], &depth_surface_);
     in_frame_ = true;
+    scenes_ = 0;
+    if (begin_back) begin_scene(nullptr);
+}
+
+void Device::begin_scene(const Surface* surface) {
+    if (!in_frame_) return;
+    if (in_scene_) end_scene();
+    if (surface) {
+        sceGxmBeginScene(context_, 0, surface->target, nullptr, nullptr, nullptr, &surface->color, nullptr);
+    } else {
+        // The display's sync object on every scene on the back buffer, as SDL's Vita renderer does.
+        sceGxmBeginScene(context_, 0, render_target_, nullptr, nullptr, syncs_[back_], &surfaces_[back_], &depth_surface_);
+    }
+    scene_surface_ = surface;
+    in_scene_ = true;
+    ++scenes_;
+}
+
+void Device::end_scene() {
+    if (!in_scene_) return;
+    sceGxmEndScene(context_, nullptr, nullptr);
+    in_scene_ = false;
+}
+
+unsigned Device::back_buffer_stride() const { return unsigned(align_up(options_.width, 64)); }
+
+SceGxmRenderTarget* Device::render_target(unsigned width, unsigned height) {
+    for (const Target& t : targets_)
+        if (t.width == width && t.height == height) return t.target;
+    SceGxmRenderTargetParams rt{};
+    rt.width = uint16_t(width);
+    rt.height = uint16_t(height);
+    rt.scenesPerFrame = kScenesPerFrame;
+    rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rt.driverMemBlock = -1;
+    SceGxmRenderTarget* target = nullptr;
+    if (!ok(sceGxmCreateRenderTarget(&rt, &target), "sceGxmCreateRenderTarget")) return nullptr;
+    targets_.push_back({width, height, target});
+    return target;
+}
+
+bool Device::finished(uint64_t f) const {
+    if (f >= frame_) return false;
+    if (frame_ - f > kDisplayBuffers) return true; // its slice has been waited for since
+    return fence_[f % kDisplayBuffers] >= uint32_t(f + 1);
+}
+
+void Device::finish() {
+    if (in_scene_) end_scene();
+    sceGxmFinish(context_);
+}
+
+void Device::release_later(Pool& pool, void* p) {
+    if (!p) return;
+    if (in_frame_) return releases_[frame_ % kDisplayBuffers].push_back({&pool, p});
+    // Between frames: once the last frame submitted is done (its slice is waited for before it is reused).
+    if (frame_ == 0 || finished(frame_ - 1)) return pool.release(p);
+    releases_[(frame_ - 1) % kDisplayBuffers].push_back({&pool, p});
 }
 
 void* Device::frame_alloc(size_t bytes, size_t align) {
@@ -269,10 +338,12 @@ void* Device::frame_alloc(size_t bytes, size_t align) {
 
 void Device::end_frame() {
     if (!in_frame_) return;
+    if (!in_scene_ || scene_surface_) begin_scene(nullptr); // the frame ends on the back buffer
     const unsigned slice = unsigned(frame_ % kDisplayBuffers);
     SceGxmNotification done{&fence_[slice], uint32_t(frame_ + 1)};
     fence_value_[slice] = done.value;
     sceGxmEndScene(context_, nullptr, &done);
+    in_scene_ = false;
     sceGxmPadHeartbeat(&surfaces_[back_], syncs_[back_]);
     const SwapData swap{display_[back_].base, options_.width, options_.height, align_up(options_.width, 64)};
     sceGxmDisplayQueueAddEntry(syncs_[front_], syncs_[back_], &swap);

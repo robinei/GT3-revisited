@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace gt3r::render::gxm {
 
@@ -39,6 +40,14 @@ private:
     RangeAllocator ranges_;
 };
 
+// A surface scenes draw to other than the display: a colour surface over a texture's memory, with the render target (the
+// tiling state) of its size. No depth: what draws to it is 2D.
+struct Surface {
+    SceGxmRenderTarget* target = nullptr;
+    SceGxmColorSurface color{};
+    unsigned width = 0, height = 0;
+};
+
 struct DeviceOptions {
     unsigned width = 960, height = 544;
     bool msaa4x = false;         // 4x multisampling, resolved as the scene ends (Vita3K resolves it wrongly)
@@ -56,9 +65,34 @@ public:
     void destroy();
     bool ready() const { return context_ != nullptr; }
 
-    // One scene to the back buffer. begin_frame waits until the frame that last used this frame's ring slice is done.
-    void begin_frame();
-    void end_frame(); // ends the scene and queues the buffer for the next vsync
+    // A frame: scenes, the last of them to the back buffer. begin_frame waits until the frame that last used this frame's
+    // ring slice is done, then begins a scene on the back buffer (unless `begin_back` is false: the first scene is then
+    // begin_scene's).
+    void begin_frame(bool begin_back = true);
+    void end_frame(); // ends the frame's last scene (on the back buffer) and queues the buffer for the next vsync
+    bool in_frame() const { return in_frame_; }
+
+    // Within a frame, a scene on another surface (null: the back buffer); the one open is ended first. A scene begun
+    // on a surface drawn earlier in the frame starts from what is there.
+    void begin_scene(const Surface* surface);
+    void end_scene();
+    const Surface* scene_surface() const { return scene_surface_; }
+    bool in_scene() const { return in_scene_; }
+    unsigned scenes_this_frame() const { return scenes_; }
+
+    // The back buffer as a surface to read: its memory and stride in pixels.
+    void* back_buffer() const { return display_[back_].base; }
+    unsigned back_buffer_stride() const;
+
+    // A render target of this size for Surfaces (made once per size, kept).
+    SceGxmRenderTarget* render_target(unsigned width, unsigned height);
+
+    // Whether the GPU has finished frame `f` (frame() is the one being recorded).
+    bool finished(uint64_t f) const;
+    // Waits for all work submitted so far (ending an open scene): for reading back.
+    void finish();
+    // Frees `p` to its pool once the GPU has finished the frame being recorded.
+    void release_later(Pool& pool, void* p);
 
     // What the frame writes for the GPU: valid until the GPU has finished this frame. Null when the slice is full.
     void* frame_alloc(size_t bytes, size_t align = 16);
@@ -105,7 +139,20 @@ private:
     volatile uint32_t* fence_ = nullptr; // the notification region's words, one per slice
     uint32_t fence_value_[kDisplayBuffers] = {};
     uint64_t frame_ = 0;
-    bool in_frame_ = false;
+    bool in_frame_ = false, in_scene_ = false;
+    const Surface* scene_surface_ = nullptr;
+    unsigned scenes_ = 0;
+
+    struct Release {
+        Pool* pool;
+        void* p;
+    };
+    std::vector<Release> releases_[kDisplayBuffers]; // by the slice of the frame that released them
+    struct Target {
+        unsigned width, height;
+        SceGxmRenderTarget* target;
+    };
+    std::vector<Target> targets_;
 
     bool alloc_block(Block& b, const char* name, SceKernelMemBlockType type, size_t bytes, Block::Map map,
                      SceGxmMemoryAttribFlags attribs = SCE_GXM_MEMORY_ATTRIB_RW, unsigned* usse_offset = nullptr);
