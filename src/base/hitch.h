@@ -15,6 +15,8 @@ inline float x = 0, z = 0, race_t = 0;
 // frame, even while a worker is streaming from the same disc.
 struct Work {
     double steps_ms = 0, feedback_ms = 0, sound_ms = 0, setup_ms = 0, draw_ms = 0;
+    // The environment cube (in setup_ms), the guard band's search (in draw_ms), the mirror (apart from both).
+    double env_ms = 0, clip_ms = 0, mirror_ms = 0;
     u64 disc_reads = 0, disc_ns = 0;
 };
 inline thread_local Work work;

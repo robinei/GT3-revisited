@@ -6,6 +6,7 @@
 // the environment cube, the off-screen renders, the blur, the photo modes' accumulation and the screen overlays.
 #include "render/view3d.h"
 
+#include "base/hitch.h"
 #include "base/log.h"
 #include "render/guard_band.h"
 #include "render/gxm/gpu3d.h"
@@ -38,7 +39,9 @@ View3D::~View3D() {
 // buffers point into it. False when the ring has no room (the static draws then keep every triangle).
 bool View3D::upload_clipped(SDL_GPUCommandBuffer*, const Mat4& view, const Mat4& proj, const Vec3& eye,
                             const std::vector<DrawItem>& items, const DrawOptions& opt) {
+    const Uint64 t0 = SDL_GetTicksNS();
     find_clipped(view, proj, eye, items, opt);
+    hitch::work.clip_ms += double(SDL_GetTicksNS() - t0) / 1e6;
     if (clip_tris_.empty()) return true;
     gxm::Device& d = gpu3d().device();
     const size_t vsize = clip_corners_.size() * sizeof(ClipVertex), isize = clip_tris_.size() * sizeof(u32);
@@ -246,6 +249,11 @@ bool View3D::ensure_cube(int size) {
 SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawItem>& items, const DrawOptions& opt, int size,
                                         unsigned faces) {
     if (!ensure_cube(size)) return nullptr;
+    const Uint64 t0 = SDL_GetTicksNS();
+    struct Timed {
+        Uint64 t0;
+        ~Timed() { hitch::work.env_ms += double(SDL_GetTicksNS() - t0) / 1e6; }
+    } timed{t0};
     static const Vec3 kDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     static const Vec3 kUp[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
     Mat4 proj = perspective(1.5707963f, 1.0f, 0.1f, std::max(opt.draw_distance, 10.0f) * 1.5f);
