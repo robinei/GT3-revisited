@@ -21,9 +21,9 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "generated"
 # The model's variants: (name, source, preprocessor definitions), as the desktop's SHADERS. The Vita tier has none of the
-# desktop's guard-band corners (CLIPPED: the CPU interpolates them), spin copies, half samples, post or resample passes.
+# desktop's spin copies, half samples, post or resample passes.
 MODELS = [("model_vert", "model_v.cg", []), ("model_vert_fast", "model_v.cg", ["FAST_VERT"]),
-          ("model_vert_depth", "model_v.cg", ["DEPTH_ONLY"]),
+          ("model_vert_depth", "model_v.cg", ["DEPTH_ONLY"]), ("model_vert_clipped", "model_v.cg", ["CLIPPED"]),
           ("model_frag", "model_f.cg", []), ("model_frag_plain", "model_f.cg", ["PLAIN"]),
           ("model_frag_opaque", "model_f.cg", ["PLAIN", "NO_DISCARD"]),
           ("model_frag_fast", "model_f.cg", ["FAST"]), ("model_frag_fast_opaque", "model_f.cg", ["FAST", "NO_DISCARD"]),

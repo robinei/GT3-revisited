@@ -1,6 +1,7 @@
 // The model vertex program: src/render/shaders/model.vert in Cg, built per variant by compile_shaders.py (MODELS):
-// model_vert (none), model_vert_fast (FAST_VERT), model_vert_depth (DEPTH_ONLY). The Vita tier has none of the
-// desktop's CLIPPED (guard-band corners come interpolated from the CPU as ordinary vertices) or SPIN_COPIES.
+// model_vert (none), model_vert_fast (FAST_VERT), model_vert_depth (DEPTH_ONLY), model_vert_clipped (CLIPPED: a corner of
+// a triangle GT3's VU clips at the guard band, from its three vertices and their weights). The Vita tier has none of
+// the desktop's SPIN_COPIES.
 //
 // Uniform buffers: VertexUniforms in BUFFER[0], VertexLighting in BUFFER[1] (render/view3d_internal.h, byte for byte;
 // each matrix as its four columns, column-major as the C++ stores it). The position goes out as model.vert's
@@ -130,6 +131,41 @@ bool outside(float4 c) {
     return c.w < vu.fog.w || abs(c.x) > 2.0 * c.w || abs(c.y) > 2.0 * c.w || (vu.far_clip.x > 0.0 && c.w > vu.far_clip.x);
 }
 
+#ifdef CLIPPED
+// A corner of a triangle GT3's VU clips at the guard band (render/guard_band.h, View3D): the triangle's three vertices
+// and the corner's weights of them (clip-space interpolation).
+void main(float3 a_pos0, float3 a_normal0, float2 a_uv0, float4 a_color0, float3 a_pos1, float3 a_normal1, float2 a_uv1,
+          float4 a_color1, float3 a_pos2, float3 a_normal2, float2 a_uv2, float4 a_color2, float3 a_weights,
+          out float4 o_position : POSITION, out float3 v_normal : TEXCOORD0, out float3 v_world : TEXCOORD3,
+          out float2 v_uv : TEXCOORD1, out float4 v_color_in : TEXCOORD2, out float3 v_lit_w : TEXCOORD4,
+          out float3 v_fog_w : TEXCOORD5) {
+    float4 ca, cb, cc, ka, kb, kc;
+    float3 wa, wb, wc, na, nb, nc, la, lb, lc;
+    float2 ua, ub, uc;
+    vertex(a_pos0, a_normal0, a_uv0, a_color0, ca, wa, na, ua, ka, la);
+    vertex(a_pos1, a_normal1, a_uv1, a_color1, cb, wb, nb, ub, kb, lb);
+    vertex(a_pos2, a_normal2, a_uv2, a_color2, cc, wc, nc, uc, kc, lc);
+    float3 k = a_weights;
+    float4 clip_pos = k.x * ca + k.y * cb + k.z * cc;
+    o_position = clip_pos;
+    v_world = k.x * wa + k.y * wb + k.z * wc;
+    v_normal = k.x * na + k.y * nb + k.z * nc;
+    v_uv = k.x * ua + k.y * ub + k.z * uc;
+    float4 color = k.x * ka + k.y * kb + k.z * kc;
+    float3 lit = k.x * la + k.y * lb + k.z * lc;
+    if (max(k.x, max(k.y, k.z)) < 1.0) {
+        // A new corner: the VU lerps the GS bytes (0x80 = 1.0) and rounds them (+ 0.5, truncated).
+        color = floor(color * 128.0 + float4(0.5, 0.5, 0.5, 0.5)) / 128.0;
+        float e = l.mat_emission.w > 0.0 ? l.mat_emission.w : 1.0;
+        lit = floor(lit / e * 128.0 + float3(0.5, 0.5, 0.5)) / 128.0 * e;
+    }
+    // The static draw has this triangle unless the GPU sees it cross the guard band too.
+    float drop = outside(ca) || outside(cb) || outside(cc) ? 0.0 : 1.0;
+    v_color_in = vu.fog.w > 0.0 ? color * clip_pos.w : color;
+    v_lit_w = lit * clip_pos.w;
+    v_fog_w = float3(fog_at(v_world) * clip_pos.w, drop, clip_pos.w);
+}
+#else
 void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color,
           out float4 o_position : POSITION,
 #ifndef FAST_VERT
@@ -157,4 +193,5 @@ void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color,
     v_lit_w = lit_sum * clip_pos.w;
     v_fog_w = float3(fog_at(world) * clip_pos.w, drop, clip_pos.w);
 }
+#endif
 #endif

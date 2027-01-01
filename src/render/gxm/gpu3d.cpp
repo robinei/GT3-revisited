@@ -1,5 +1,6 @@
 #if defined(__vita__)
 #include "render/gxm/gpu3d.h"
+#include "render/guard_band.h"
 
 #include "base/log.h"
 #include "render/gpu_context.h"
@@ -17,6 +18,7 @@
 #include "render/gxm/shaders/generated/model_frag_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_depth_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_fast_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_gxp.h"
@@ -137,6 +139,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
     vertex_ids_[int(VertexStage::Model)] = d.register_program(shaders::model_vert_gxp);
     vertex_ids_[int(VertexStage::Fast)] = d.register_program(shaders::model_vert_fast_gxp);
     vertex_ids_[int(VertexStage::Depth)] = d.register_program(shaders::model_vert_depth_gxp);
+    vertex_ids_[int(VertexStage::Clipped)] = d.register_program(shaders::model_vert_clipped_gxp);
     const std::pair<FragmentStage, const unsigned char*> fragments[] = {
         {FragmentStage::Model, shaders::model_frag_gxp},
         {FragmentStage::Plain, shaders::model_frag_plain_gxp},
@@ -163,18 +166,35 @@ bool Gpu3D::create(Renderer2D* r2d) {
         const SceGxmShaderPatcherId id = vertex_ids_[s];
         if (!id) continue;
         const SceGxmProgram* program = sceGxmShaderPatcherGetProgramFromId(id);
-        SceGxmVertexAttribute attrs[4];
+        SceGxmVertexAttribute attrs[13];
         unsigned n = 0;
         auto add = [&](const char* name, unsigned offset, SceGxmAttributeFormat format, unsigned components) {
             const unsigned reg = resource(program, name);
             if (reg != ~0u) attrs[n++] = {0, uint16_t(offset), uint8_t(format), uint8_t(components), uint16_t(reg)};
         };
-        add("a_pos", offsetof(CompactVertex, pos), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
-        add("a_normal", offsetof(CompactVertex, normal), SCE_GXM_ATTRIBUTE_FORMAT_S8N, 3);
-        add("a_uv", offsetof(CompactVertex, uv), SCE_GXM_ATTRIBUTE_FORMAT_F32, 2);
-        add("a_color", offsetof(CompactVertex, color), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4);
+        // The clipped corners are View3D's ClipVertex as the CPU made them (render/guard_band.h): three scene::Vertex
+        // and the weights; the rest, CompactVertex.
+        const bool clipped = s == int(VertexStage::Clipped);
+        if (clipped) {
+            static const char* const names[3][4] = {{"a_pos0", "a_normal0", "a_uv0", "a_color0"},
+                                                    {"a_pos1", "a_normal1", "a_uv1", "a_color1"},
+                                                    {"a_pos2", "a_normal2", "a_uv2", "a_color2"}};
+            for (unsigned k = 0; k < 3; ++k) {
+                const unsigned at = unsigned(offsetof(ClipVertex, v)) + k * unsigned(sizeof(scene::Vertex));
+                add(names[k][0], at + offsetof(scene::Vertex, pos), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
+                add(names[k][1], at + offsetof(scene::Vertex, normal), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
+                add(names[k][2], at + offsetof(scene::Vertex, uv), SCE_GXM_ATTRIBUTE_FORMAT_F32, 2);
+                add(names[k][3], at + offsetof(scene::Vertex, color), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4);
+            }
+            add("a_weights", offsetof(ClipVertex, b), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
+        } else {
+            add("a_pos", offsetof(CompactVertex, pos), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
+            add("a_normal", offsetof(CompactVertex, normal), SCE_GXM_ATTRIBUTE_FORMAT_S8N, 3);
+            add("a_uv", offsetof(CompactVertex, uv), SCE_GXM_ATTRIBUTE_FORMAT_F32, 2);
+            add("a_color", offsetof(CompactVertex, color), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4);
+        }
         for (int w = 0; w < 2; ++w) {
-            const SceGxmVertexStream stream{sizeof(CompactVertex),
+            const SceGxmVertexStream stream{uint16_t(clipped ? sizeof(ClipVertex) : sizeof(CompactVertex)),
                                             uint16_t(w ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT)};
             vertex_programs_[s][w] = d.vertex_program(id, attrs, n, &stream, 1);
         }
