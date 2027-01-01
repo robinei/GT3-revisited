@@ -113,7 +113,7 @@ void View3D::release_accumulation() { accum_count_ = 0; }
 // The last picture drawn (color_'s used corner), read once the GPU has finished: a photo's or a capture's, so the wait
 // and the uncached reads do not matter. Opaque (texel alpha is reflectivity).
 bool View3D::read_picture(std::vector<u32>& rgba, int& w, int& h) {
-    if (!color_ || !color_->data || used_w_ <= 0 || used_h_ <= 0) return false;
+    if (on_display_ || !color_ || !color_->data || used_w_ <= 0 || used_h_ <= 0) return false; // (on_display_: none kept)
     gpu3d().device().finish();
     const size_t pw = size_t(used_w_), ph = size_t(used_h_);
     rgba.resize(pw * ph);
@@ -137,12 +137,18 @@ SDL_GPUTexture* View3D::placeholder_cube() {
 // The scene into `target` (w x h of it): cleared to opt.clear, the early items, then the late ones. (Depth and stencil
 // start from the target's background values: the far plane, 0.)
 bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
-                       const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard) {
-    if (!target || !target->surface.target) return false;
+                       const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard, bool display) {
+    if (!display && (!target || !target->surface.target)) return false;
     if (!opt.env_cube) placeholder_cube();
     if (has_depth_reset(items)) ensure_quad();
     gxm::Gpu3D& g = gpu3d();
-    g.begin_scene(target, w, h);
+    g.set_env_cube(opt.env_cube && !opt.env_sphere); // (View3D::encode: env_ground.w 1 or 2)
+    // `display`: in the display buffer's own scene, over what the 2D renderer drew there and under what it draws next.
+    if (display) {
+        if (!g.begin_display_scene(w, h)) return false;
+    } else {
+        g.begin_scene(target, w, h);
+    }
     g.renderer2d().fill_scene({opt.clear[0], opt.clear[1], opt.clear[2], opt.clear[3]});
     sceGxmSetFrontStencilRef(g.device().context(), 1); // (the frame alpha's full bit: PipelineKey::stencil)
     guard_on_ = guard && opt.guard_near > 0 && upload_clipped(nullptr, view, proj, eye, items, opt);
@@ -157,7 +163,8 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     encode(nullptr, nullptr, view, proj, eye, items, opt, Items::Late);
     stats_.meshes_drawn += early.meshes_drawn, stats_.meshes_culled += early.meshes_culled;
     stats_.draw_calls += early.draw_calls, stats_.triangles += early.triangles;
-    g.end_scene();
+    if (display) g.end_display_scene();
+    else g.end_scene();
     return true;
 }
 
@@ -184,6 +191,23 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     if (whole) pw = ow, ph = oh;
     if (opt.fixed_width > 0 && opt.fixed_height > 0) pw = opt.fixed_width, ph = opt.fixed_height;
     flush_batch();
+    // DrawOptions::direct: a whole-screen opaque picture goes straight into the display buffer's scene. No scene of its
+    // own, no 960 x 544 target written and read back by a composite quad: the tile renderer shades each pixel once, and
+    // the 2D that follows (the overlay, the HUD) lands over it in the same scene. (GT3R_GXM_DIRECT=0 through args.txt's
+    // --env: the off-screen picture, to compare.) The picture is then not kept: read_picture has none.
+    static const bool direct_on = [] {
+        const char* e = std::getenv("GT3R_GXM_DIRECT");
+        return !e || *e != '0';
+    }();
+    on_display_ = false;
+    if (whole && opt.direct && direct_on && opt.clear[3] >= 1.0f && opt.composite_alpha >= 1.0f && !opt.transmission &&
+        scene_gxm(nullptr, pw, ph, view, proj, eye, items, opt, true, true)) {
+        used_w_ = pw, used_h_ = ph;
+        on_display_ = true;
+        composed_ = {};
+        if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
+        return;
+    }
     if (!ensure_target(renderer, pw, ph)) return;
     used_w_ = pw, used_h_ = ph;
     if (!scene_gxm(color_, pw, ph, view, proj, eye, items, opt, true)) return;
@@ -288,6 +312,7 @@ SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawI
     if (!opt.env_cube) placeholder_cube();
     if (has_depth_reset(items)) ensure_quad();
     gxm::Gpu3D& g = gpu3d();
+    g.set_env_cube(false); // (o.env_cube is none: the gradient)
     guard_on_ = false, hdr_active_ = false, osp_pass_ = 0, one_sample_pass_ = false;
     for (int f = 0; f < 6; ++f) {
         if (!(faces & (1u << f))) continue;

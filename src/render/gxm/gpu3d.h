@@ -53,6 +53,9 @@ struct SDL_GPUSampler {
 struct SDL_GPUGraphicsPipeline {
     SceGxmVertexProgram* vertex16 = nullptr; // for 16-bit indices (a GXM stream names its index width)
     SceGxmVertexProgram* vertex32 = nullptr;
+    // The Fast stage's programs for one lighting program (model_v.cg's LIT_NONE, LIT_LIGHTS: VertexLighting::eye_dir.w 0
+    // and 1), for 16-bit and 32-bit indices; null in the other stages (render/gxm/pass_encoder_gxm.h picks).
+    SceGxmVertexProgram* lean[2][2] = {};
     SceGxmFragmentProgram* fragment = nullptr;
     SceGxmPrimitiveType primitive = SCE_GXM_PRIMITIVE_TRIANGLES;
     SceGxmCullMode cull = SCE_GXM_CULL_NONE;
@@ -119,6 +122,10 @@ public:
 
     SDL_GPUGraphicsPipeline* pipeline(const PipelineKey& key);
     size_t pipeline_count() const { return pipelines_.size(); }
+    // Whether the scene's car reflections read the environment cube (FragmentUniforms::env_ground.w 1 or 2), not the
+    // gradient or a sphere map: their pipelines (PipelineKey::env_refl) then take model_frag_env_cube, which has the cube's
+    // code alone. View3D sets it before a scene's draws.
+    void set_env_cube(bool on) { env_cube_ = on; }
 
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
     // `face` >= 0: that face of a cube target.
@@ -126,6 +133,10 @@ public:
     // A size x size cube whose faces 3D scenes draw into (swizzled surfaces over the cube's own memory).
     SDL_GPUTexture* create_cube_target(unsigned size);
     void end_scene();
+    // The 3D's draws in the display buffer's scene, its viewport the whole w x h: false when the 2D renderer is drawing
+    // into a texture. end_display_scene hands the scene back to the 2D renderer, still open.
+    bool begin_display_scene(int w, int h);
+    void end_display_scene();
 
     // The frame a draw now belongs to (what last_frame records).
     uint64_t frame() const;
@@ -133,10 +144,13 @@ public:
 
 private:
     Renderer2D* r2d_ = nullptr;
-    SceGxmShaderPatcherId vertex_ids_[5] = {};    // by VertexStage
+    static constexpr int kLeanUnlit = 5, kLeanLights = 6; // after VertexStage's five: model_vert_fast_unlit, _lights
+    SceGxmShaderPatcherId vertex_ids_[7] = {};    // by VertexStage, then the lean two
+    SceGxmShaderPatcherId env_cube_id_ = nullptr; // model_frag_env_cube
+    bool env_cube_ = false;
     SceGxmShaderPatcherId fragment_ids_[17] = {}; // by FragmentStage
     std::unordered_map<u64, SDL_GPUGraphicsPipeline*> pipelines_;
-    SceGxmVertexProgram* vertex_programs_[5][2] = {}; // by VertexStage, for 16-bit and 32-bit indices
+    SceGxmVertexProgram* vertex_programs_[7][2] = {}; // as vertex_ids_, for 16-bit and 32-bit indices
     SceGxmVertexProgram* quad_vertex_ = nullptr;
     SceGxmFragmentProgram* resample_fragment_ = nullptr;
     // Released textures' structs, with the device frame they were released in: kept until a later frame, so a draw of

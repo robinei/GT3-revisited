@@ -2,6 +2,10 @@
 // model_vert (none), model_vert_fast (FAST_VERT), model_vert_depth (DEPTH_ONLY), model_vert_clipped (CLIPPED: a corner of
 // a triangle GT3's VU clips at the guard band, from its three vertices and their weights). The Vita tier has none of
 // the desktop's SPIN_COPIES.
+// model_vert_fast_unlit (FAST_VERT LIT_NONE) and model_vert_fast_lights (FAST_VERT LIT_LIGHTS) are model_vert_fast for a
+// draw whose VertexLighting::eye_dir.w is 0 (no lighting program) or 1 (the lights): the same outputs without the other
+// programs' code, which psp2cgc otherwise runs for every vertex (353 instructions a vertex, 79 and 224 in these). The
+// pass encoder picks them by the lighting block it is given (render/gxm/pass_encoder_gxm.h).
 //
 // Uniform buffers: VertexUniforms in BUFFER[0], VertexLighting in BUFFER[1] (render/view3d_internal.h, byte for byte;
 // each matrix as its four columns, column-major as the C++ stores it). The position goes out as model.vert's
@@ -51,6 +55,15 @@ struct VertexLighting {
 };
 uniform VertexLighting l : BUFFER[1];
 
+// The lighting program (VertexLighting::eye_dir.w): a constant in the variants made for one.
+#if defined(LIT_NONE)
+#define LIT_MODE 0.0
+#elif defined(LIT_LIGHTS)
+#define LIT_MODE 1.0
+#else
+#define LIT_MODE l.eye_dir.w
+#endif
+
 float3 world_of(float3 p) { return (vu.model[0] * p.x + vu.model[1] * p.y + vu.model[2] * p.z + vu.model[3]).xyz; }
 float3 normal_of(float3 n) { return vu.normal_mat[0].xyz * n.x + vu.normal_mat[1].xyz * n.y + vu.normal_mat[2].xyz * n.z; }
 
@@ -62,9 +75,9 @@ void vertex(float3 pos, float3 nrm, float2 uv, float4 a_col, out float4 o_clip, 
             out float2 o_uv, out float4 o_color, out float3 o_lit) {
     o_clip = clip_of(pos);
 #ifdef FAST_VERT
-    bool need_world = vu.fog.z > 0.5 || l.eye_dir.w > 1.5;
+    bool need_world = vu.fog.z > 0.5 || LIT_MODE > 1.5;
     o_world = need_world ? world_of(pos) : float3(0.0, 0.0, 0.0);
-    o_normal = l.eye_dir.w > 0.5 ? normal_of(nrm) : float3(0.0, 1.0, 0.0);
+    o_normal = LIT_MODE > 0.5 ? normal_of(nrm) : float3(0.0, 1.0, 0.0);
 #else
     o_world = world_of(pos);
     o_normal = normal_of(nrm);
@@ -73,13 +86,13 @@ void vertex(float3 pos, float3 nrm, float2 uv, float4 a_col, out float4 o_clip, 
     float4 color = l.vertex_color.x > 0.5 ? float4(a_col.rgb * (255.0 / 128.0), a_col.a) : a_col;
     o_color = color;
     o_lit = float3(1.0, 1.0, 1.0);
-    if (l.eye_dir.w > 2.5) {
+    if (LIT_MODE > 2.5) {
         // GT3's environment programs (course chunk kinds 2 and 3).
         float3 n = o_normal;
         float3 D = o_world - l.eye_dir.xyz;
         float p = 1.0 / max(length(D), 1e-6);
         float3 R = D - 2.0 * dot(D, n) * n;
-        if (l.eye_dir.w < 3.5) {
+        if (LIT_MODE < 3.5) {
             float3 e = float3(dot(l.env_rows[0].xyz, R), dot(l.env_rows[1].xyz, R), dot(l.env_rows[2].xyz, R)) * p;
             float m = max(length(e + float3(0.0, 0.0, 1.0)), 1e-6);
             o_uv = float2(0.5 + 0.5 * e.x / m, 0.5 - 0.5 * e.y / m);
@@ -94,7 +107,7 @@ void vertex(float3 pos, float3 nrm, float2 uv, float4 a_col, out float4 o_clip, 
             o_uv = float2(l.env_pano.x - u / 8.0, l.env_pano.z - l.env_pano.y * (y * y * y + 2.0 * y));
         }
         o_color = color * (l.env_c0 + l.env_c1 * min(dot(D, n) * p, 0.0));
-    } else if (l.eye_dir.w > 1.5) {
+    } else if (LIT_MODE > 1.5) {
         // The road sheen's VU program (course chunk kind 4): the byte's low 8 bits.
         float3 n = o_normal;
         float3 D = o_world - l.eye_dir.xyz;
@@ -102,7 +115,7 @@ void vertex(float3 pos, float3 nrm, float2 uv, float4 a_col, out float4 o_clip, 
         float c = max(dot(normalize(l.light_dir[0].xyz), R) / max(length(D), 1e-6), 0.0);
         float3 byte_ = floor(l.light_specular[0].rgb * l.mat_specular.rgb * (128.0 * l.mat_diffuse.w) * pow(c, l.mat_specular.w));
         o_lit = glsl_mod(byte_, 256.0) / 128.0 * l.mat_emission.w;
-    } else if (l.eye_dir.w > 0.5) {
+    } else if (LIT_MODE > 0.5) {
         float3 n = normalize(o_normal);
         float3 E = normalize(l.eye_dir.xyz);
         float3 lit_sum = l.mat_emission.rgb + l.light_ambient.rgb * l.mat_ambient.rgb;

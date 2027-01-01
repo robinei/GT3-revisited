@@ -51,6 +51,10 @@ struct DrawOptions {
     // instead of before the first model_order item: what lies behind those items' opaque passes
     // is not shaded, the course drawn before them too.
     bool prepass_first = false;
+    // The picture is only to be shown, under the 2D drawn after it: a device that can (the Vita's tile renderer,
+    // render/gxm/view3d_gxm.cpp) draws a whole-screen opaque one straight into the display's buffer, and keeps none for
+    // read_picture. Elsewhere it changes nothing.
+    bool direct = false;
     Vec3 light_dir{0.45f, 0.8f, 0.4f}; // towards the light, world space
     float ambient = 0.35f;
     float alpha_ref = 0.5f;            // alpha test threshold for kAlphaTest (opaque primitives)
@@ -948,8 +952,10 @@ private:
     void flush_last(SDL_GPUCommandBuffer* cmd);
 #if defined(__vita__)
     // The Vita's one scene of a picture (render/gxm/view3d_gxm.cpp); `guard`: with GT3's guard band (View3D::draw).
+    // `display`: into the display buffer's scene, not `target` (DrawOptions::direct).
     bool scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
-                   const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard = false);
+                   const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard = false, bool display = false);
+    bool on_display_ = false; // the last picture went straight to the display: none kept to read
     SDL_GPUTexture* cube_copy_ = nullptr; // the cube sampled in Vita3K (render/gxm/view3d_gxm.cpp)
 #endif
     // Photo mode's running mean (DrawOptions::accumulate): accum_count_ pictures of

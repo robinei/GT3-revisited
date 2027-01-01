@@ -8,6 +8,7 @@
 #include "render/gxm/texture_pack.h"
 #include "render/gxm/shaders/generated/alpha_fill_f_gxp.h"
 #include "render/gxm/shaders/generated/alpha_zero_f_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_env_cube_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_env_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_fast_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_fast_opaque_gxp.h"
@@ -21,6 +22,8 @@
 #include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_depth_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_fast_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_fast_lights_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_fast_unlit_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_gxp.h"
 #include "render/gxm/shaders/generated/no_color_f_gxp.h"
 #include "render/gxm/shaders/generated/quad_v_gxp.h"
@@ -147,6 +150,9 @@ bool Gpu3D::create(Renderer2D* r2d) {
     vertex_ids_[int(VertexStage::Fast)] = d.register_program(shaders::model_vert_fast_gxp);
     vertex_ids_[int(VertexStage::Depth)] = d.register_program(shaders::model_vert_depth_gxp);
     vertex_ids_[int(VertexStage::Clipped)] = d.register_program(shaders::model_vert_clipped_gxp);
+    vertex_ids_[kLeanUnlit] = d.register_program(shaders::model_vert_fast_unlit_gxp);
+    vertex_ids_[kLeanLights] = d.register_program(shaders::model_vert_fast_lights_gxp);
+    env_cube_id_ = d.register_program(shaders::model_frag_env_cube_gxp);
     const std::pair<FragmentStage, const unsigned char*> fragments[] = {
         {FragmentStage::Model, shaders::model_frag_gxp},
         {FragmentStage::Plain, shaders::model_frag_plain_gxp},
@@ -169,7 +175,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
         return false;
     }
     // The vertex programs, a pair a stage: for 16-bit and 32-bit indices (a GXM stream names its index width).
-    for (int s = 0; s < 5; ++s) {
+    for (int s = 0; s < 7; ++s) {
         const SceGxmShaderPatcherId id = vertex_ids_[s];
         if (!id) continue;
         const SceGxmProgram* program = sceGxmShaderPatcherGetProgramFromId(id);
@@ -267,7 +273,9 @@ void Gpu3D::destroy() {
 }
 
 SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
-    const u64 packed = key.pack();
+    // (Bit 63: the reflection pass's cube-only program, set_env_cube. PipelineKey::pack's own bits end at 42.)
+    const bool cube = key.env_refl && env_cube_ && env_cube_id_;
+    const u64 packed = key.pack() | (cube ? 1ull << 63 : 0ull);
     auto it = pipelines_.find(packed);
     if (it != pipelines_.end()) return it->second;
     SDL_GPUGraphicsPipeline* p = make_pipeline(key);
@@ -277,7 +285,8 @@ SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
 
 SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     const PipelineState st = pipeline_state(key, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, true);
-    const SceGxmShaderPatcherId vid = vertex_ids_[int(st.vertex)], fid = fragment_ids_[int(st.fragment)];
+    const bool cube = st.fragment == FragmentStage::EnvRefl && env_cube_ && env_cube_id_;
+    const SceGxmShaderPatcherId vid = vertex_ids_[int(st.vertex)], fid = cube ? env_cube_id_ : fragment_ids_[int(st.fragment)];
     if (!vid || !fid) {
         LOG_INFO("gxm 3D: no shaders for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
                  static_cast<unsigned long long>(key.pack()));
@@ -303,6 +312,10 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     p->fragment = device().fragment_program(fid, vid, &blend);
     p->vertex16 = vertex_programs_[int(st.vertex)][0];
     p->vertex32 = vertex_programs_[int(st.vertex)][1];
+    // (The lean programs write the Fast stage's outputs, every one: the fragment program linked to it reads them alike.)
+    if (st.vertex == VertexStage::Fast)
+        for (int k = 0; k < 2; ++k)
+            for (int w = 0; w < 2; ++w) p->lean[k][w] = vertex_programs_[kLeanUnlit + k][w];
     if (!p->fragment || !p->vertex16 || !p->vertex32) {
         LOG_WARN("gxm 3D: no pipeline for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
                  static_cast<unsigned long long>(key.pack()));
@@ -613,6 +626,19 @@ void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h, int face) {
 }
 
 void Gpu3D::end_scene() { device().end_scene(); }
+
+// The 3D's draws inside the display buffer's scene (the 2D renderer's): no scene begun or ended when one is open there.
+// The display's depth and stencil start from the 3D's background values (gxm_device.cpp), which the 2D never writes.
+bool Gpu3D::begin_display_scene(int w, int h) {
+    if (!r2d_->begin_3d()) return false;
+    SceGxmContext* ctx = device().context();
+    const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
+    sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f);
+    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
+    return true;
+}
+
+void Gpu3D::end_display_scene() { r2d_->end_3d(); }
 
 } // namespace gt3r::render::gxm
 

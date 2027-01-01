@@ -95,6 +95,9 @@ public:
     SDL_Surface* read_pixels(const SDL_Rect* rect);
     void flush();
     void present();
+    // The 3D renderer's draws in the display's scene, between the 2D's (render/gxm/gpu3d.cpp: begin_display_scene).
+    bool begin_3d();
+    void end_3d();
 
 private:
     // One vertex, as both 2D vertex programs read it: clip-space position, texture coordinates, RGBA8 colour.
@@ -152,6 +155,7 @@ private:
     SceGxmFragmentProgram* fragment_program(Kind kind, SDL_BlendMode blend);
     void begin_draw(const State& s, unsigned vertices, unsigned indices);
     void ensure_scene();
+    void scene_state(const Surface* want);
     void bind(const State& s);
     void emit_triangles(const State& s, const Point* points, unsigned point_count, const uint16_t* indices, unsigned index_count);
     void emit_quad(const State& s, const Point quad[4]);

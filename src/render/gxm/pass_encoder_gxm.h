@@ -43,7 +43,12 @@ public:
         }
     }
     void push_vertex_uniforms(u32 slot, const void* data, u32 size) {
-        if (const void* m = uniforms(data, size)) sceGxmSetVertexUniformBuffer(ctx_, slot, m);
+        const void* m = uniforms(data, size);
+        if (!m) return;
+        sceGxmSetVertexUniformBuffer(ctx_, slot, m);
+        // VertexLighting (slot 1): its lighting program, eye_dir.w, the block's fourth float (draw picks the vertex
+        // program made for it).
+        if (slot == 1 && size >= 16) std::memcpy(&lit_mode_, static_cast<const u8*>(data) + 12, sizeof lit_mode_);
     }
     void push_fragment_uniforms(u32 slot, const void* data, u32 size) {
         if (const void* m = uniforms(data, size)) sceGxmSetFragmentUniformBuffer(ctx_, slot, m);
@@ -57,6 +62,10 @@ public:
     void draw(u32 count, u32 instances, u32 first, s32 vertex_offset) {
         if (!pipe_ || !vertices_ || !indices_ || !vertices_->data || !indices_->data || instances != 1) return;
         SceGxmVertexProgram* vp = index32_ ? pipe_->vertex32 : pipe_->vertex16;
+        // The Fast stage without the lighting programs this draw does not run (model_v.cg: LIT_NONE, LIT_LIGHTS), once
+        // the scene's lighting block is known.
+        if (lit_mode_ >= 0.0f && lit_mode_ < 1.5f)
+            if (SceGxmVertexProgram* lean = pipe_->lean[lit_mode_ < 0.5f ? 0 : 1][index32_ ? 1 : 0]) vp = lean;
         if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp;
         const size_t stride = vertices_->vertices ? sizeof(gxm::CompactVertex) : 0;
         sceGxmSetVertexStream(ctx_, 0, static_cast<const u8*>(vertices_->data) + ptrdiff_t(vertex_offset) * ptrdiff_t(stride));
@@ -79,6 +88,7 @@ private:
     uint64_t frame_;
     SDL_GPUGraphicsPipeline* pipe_ = nullptr;
     SceGxmVertexProgram* vertex_ = nullptr;
+    float lit_mode_ = -1.0f; // VertexLighting::eye_dir.w as last pushed (none yet: the stage's whole program)
     SDL_GPUBuffer* vertices_ = nullptr;
     SDL_GPUBuffer* indices_ = nullptr;
     bool index32_ = false;

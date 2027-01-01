@@ -242,6 +242,10 @@ bool Device::create(const DeviceOptions& options) {
                                           samples_x, depth_.base, nullptr),
             "sceGxmDepthStencilSurfaceInit"))
         return destroy(), false;
+    // As the 3D's targets (gpu3d.cpp): the far plane of View3D's reversed depth and stencil 0, for a picture drawn straight
+    // into the display's scene (Gpu3D::begin_display_scene). The 2D neither tests nor writes them.
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&depth_surface_, 0.0f);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(&depth_surface_, 0);
 
     // The shader patcher, which links programs to vertex layouts and blend states.
     constexpr size_t kPatcherBuffer = 64 * 1024, kPatcherUsse = 64 * 1024;

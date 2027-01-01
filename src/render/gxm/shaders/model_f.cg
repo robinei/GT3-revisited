@@ -17,6 +17,12 @@
 // - No texelFetch: a texel is read at its centre from level 0 (texel_at; exact with a nearest or a bilinear sampler).
 // - The GT3 sphere-map lookup of the car reflections takes model.frag's ENV_REFL form (its exact algebraic equivalent,
 //   without acos / asin / atan) in every variant.
+// - The FAST variants choose by arithmetic where model.frag branches on a uniform: psp2cgc computes a uniform's part
+//   once a draw (the secondary program) but runs both sides of such a branch in every pixel. The values are
+//   model.frag's. (Per pixel: FAST NO_DISCARD 34 instructions to 25, FAST 56 to 38.)
+// - model_frag_env_cube (ENV_REFL ENV_CUBE) is model_frag_env for a reflection read from the cube (env_ground.w 1 or
+//   2), without the gradient's and the sphere map's code: 169 instructions a pixel to 119. Gpu3D picks it
+//   (Gpu3D::set_env_cube).
 
 uniform sampler2D u_tex : TEXUNIT0;
 
@@ -60,11 +66,10 @@ float2 region_uv_fast(float2 uv, float2 duv_dx, float2 duv_dy) {
 
 float4 main(float2 v_uv : TEXCOORD1, float4 v_color_in : TEXCOORD2, float3 v_lit_w : TEXCOORD4, float3 v_fog_w : TEXCOORD5)
     : COLOR {
-#ifndef NO_DISCARD
-    if (v_fog_w.y > 0.0) discard;
-#endif
     float inv_w = 1.0 / v_fog_w.z;
-    float4 vc = u.params.z > 0.5 ? v_color_in * inv_w : v_color_in;
+    // (params.z: the colour came times the clip w.)
+    float guard = u.params.z > 0.5 ? 1.0 : 0.0;
+    float4 vc = v_color_in * (guard * inv_w + (1.0 - guard));
 #ifdef FAST_UVR
     float2 duv_dx = ddx(v_uv), duv_dy = ddy(v_uv);
     float4 t = tex2D<float4>(u_tex, region_uv_fast(v_uv, duv_dx, duv_dy), duv_dx, duv_dy);
@@ -73,17 +78,24 @@ float4 main(float2 v_uv : TEXCOORD1, float4 v_color_in : TEXCOORD2, float3 v_lit
 #endif
     float a = t.a * vc.a;
 #ifndef NO_DISCARD
+    // The guard band's drop and the alpha test in one clip (which drops a pixel where its argument is negative). The test
+    // keeps lo < alpha <= hi: discard alpha <= ref is lo = ref (as alpha < ref (1 + 2^-22) + 1e-30, two floats above ref),
+    // the inverse (params.x >= 2, keep only alpha <= ref - 2) hi = ref - 2, no test lo = -1, hi = 1e30.
     // (Alpha-to-coverage, params.x >= 4: the plain test at its threshold here.)
-    float ref = u.params.x >= 4.0 ? u.params.x - 4.0 : u.params.x;
-    if (ref >= 0.0 && (u.params.x < 2.0 || u.params.x >= 4.0 ? a <= ref : a > ref - 2.0)) discard;
+    float x = u.params.x >= 4.0 ? u.params.x - 4.0 : u.params.x;
+    float lo = x >= 0.0 && x < 2.0 ? x * (1.0 + 2.4e-7) + 1e-30 : -1.0;
+    float hi = x >= 2.0 ? x - 2.0 : 1e30;
+    clip(min(-v_fog_w.y, min(hi - a, a - lo)));
 #endif
     float3 c = floor(t.rgb * 255.0 + 0.05) * vc.rgb;
-    if (u.params.y < 0.5) c *= (v_lit_w * inv_w);
+    // (params.y: unlit.)
+    float lit = u.params.y < 0.5 ? 1.0 : 0.0;
+    c *= v_lit_w * (lit * inv_w) + (1.0 - lit);
     c = min(floor(c + 1e-3), 255.0);
-    if (u.fog_color.w > 0.0) {
-        float3 f = u.fog_color.rgb;
-        c = floor(f + (c - f) * ((255.0 / 256.0) * (1.0 - v_fog_w.x * inv_w)) + 1e-3);
-    }
+    // The fog. Off, its colour is 0 (the C++ leaves it so) and its share 1: floor(c + 1e-3), which is c, whole already.
+    float fog_a = u.fog_color.w > 0.0 ? 255.0 / 256.0 : 1.0, fog_b = u.fog_color.w > 0.0 ? 255.0 / 256.0 : 0.0;
+    float3 f = u.fog_color.rgb;
+    c = floor((c - f) * (fog_a - fog_b * (v_fog_w.x * inv_w)) + (f + 1e-3));
     float3 rgb = c * u.picture.x - u.picture.y;
     return float4(rgb, a);
 }
@@ -279,6 +291,11 @@ float3 gt3_sphere_dir(float3 r) {
 
 // The car reflection's environment colour in direction r (env_ground.w selects the source).
 float3 reflection_env(float3 r) {
+#ifdef ENV_CUBE
+    // (Gpu3D::set_env_cube: env_ground.w is 1 or 2.)
+    if (u.env_ground.w > 1.5) r = gt3_sphere_dir(r);
+    return texCUBE<float4>(u_env, r).rgb;
+#else
     if (u.env_ground.w > 1.5 && u.env_ground.w < 2.5) r = gt3_sphere_dir(r);
     float3 env = u.env_ground.w > 0.5 ? texCUBE<float4>(u_env, r).rgb : env_color(r);
     if (u.env_ground.w > 2.5) {
@@ -288,6 +305,7 @@ float3 reflection_env(float3 r) {
         env = tex2D<float4>(u_sphere, float2(0.5 + 0.5 * e.x / m, 0.5 - 0.5 * e.y / m)).rgb;
     }
     return env;
+#endif
 }
 #endif
 

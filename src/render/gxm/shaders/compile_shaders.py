@@ -23,13 +23,16 @@ OUT = HERE / "generated"
 # The model's variants: (name, source, preprocessor definitions), as the desktop's SHADERS. The Vita tier has none of the
 # desktop's spin copies, half samples, post or resample passes.
 MODELS = [("model_vert", "model_v.cg", []), ("model_vert_fast", "model_v.cg", ["FAST_VERT"]),
+          ("model_vert_fast_unlit", "model_v.cg", ["FAST_VERT", "LIT_NONE"]),
+          ("model_vert_fast_lights", "model_v.cg", ["FAST_VERT", "LIT_LIGHTS"]),
           ("model_vert_depth", "model_v.cg", ["DEPTH_ONLY"]), ("model_vert_clipped", "model_v.cg", ["CLIPPED"]),
           ("model_frag", "model_f.cg", []), ("model_frag_plain", "model_f.cg", ["PLAIN"]),
           ("model_frag_opaque", "model_f.cg", ["PLAIN", "NO_DISCARD"]),
           ("model_frag_fast", "model_f.cg", ["FAST"]), ("model_frag_fast_opaque", "model_f.cg", ["FAST", "NO_DISCARD"]),
           ("model_frag_fast_uvr", "model_f.cg", ["FAST", "FAST_UVR"]),
           ("model_frag_fast_uvr_opaque", "model_f.cg", ["FAST", "FAST_UVR", "NO_DISCARD"]),
-          ("model_frag_env", "model_f.cg", ["ENV_REFL"]), ("model_frag_filter", "model_f.cg", ["PLAIN", "GS_FILTER"]),
+          ("model_frag_env", "model_f.cg", ["ENV_REFL"]), ("model_frag_env_cube", "model_f.cg", ["ENV_REFL", "ENV_CUBE"]),
+          ("model_frag_filter", "model_f.cg", ["PLAIN", "GS_FILTER"]),
           ("model_frag_fx", "model_f.cg", ["FX"])]
 
 

@@ -367,6 +367,12 @@ void Renderer2D::ensure_scene() {
     }
     flush();
     device_.begin_scene(want);
+    scene_state(want);
+    if (!want) emit_pending_clear();
+}
+
+// The 2D's own state in a scene on `want` (null: the display), after a scene began or the 3D renderer drew in it.
+void Renderer2D::scene_state(const Surface* want) {
     state_set_ = false;
     SceGxmContext* ctx = device_.context();
     sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -379,8 +385,21 @@ void Renderer2D::ensure_scene() {
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 0, 0);
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
     sceGxmSetFrontDepthBias(ctx, 0, 0);
-    if (!want) emit_pending_clear();
 }
+
+// A whole-screen 3D picture in the display's scene (Gpu3D::begin_display_scene): the scene open, what the 2D drew so far
+// emitted under it. A clear still pending is dropped: the picture covers the buffer. False while the 2D draws into a
+// texture. end_3d sets the 2D's state again in the same scene.
+bool Renderer2D::begin_3d() {
+    if (target_) return false;
+    pending_clear_ = false;
+    ensure_scene();
+    flush();
+    state_set_ = false;
+    return true;
+}
+
+void Renderer2D::end_3d() { scene_state(nullptr); }
 
 void Renderer2D::emit_pending_clear() {
     if (!pending_clear_ || target_) return;
