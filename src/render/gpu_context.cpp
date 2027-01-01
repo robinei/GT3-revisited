@@ -1113,6 +1113,8 @@ SDL_GPUGraphicsPipeline* GpuContext::create_pipeline(const PipelineKey& key) {
     return p;
 }
 
+const char* GpuContext::driver_name() const { return SDL_GetGPUDeviceDriver(device_); }
+
 SDL_GPUTexture* GpuContext::create_target(int w, int h) {
     if (w <= 0 || h <= 0) return nullptr;
     SDL_GPUTextureCreateInfo ti{};

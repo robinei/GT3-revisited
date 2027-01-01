@@ -261,7 +261,7 @@ public:
     bool xr() const { return xr_; }
     const xr::Session::DeviceRequest& xr_request() const { return xr_request_; }
 #endif
-    const char* driver_name() const { return SDL_GetGPUDeviceDriver(device_); }
+    const char* driver_name() const;
     // The OpenGL ES device (gpu_gles.h) rather than SDL_GPU's.
     bool gles() const { return gles_; }
     // The GPU and its driver, as the log's "3D renderer" line names them (the device test's results are kept for it).
