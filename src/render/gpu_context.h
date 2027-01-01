@@ -395,6 +395,17 @@ public:
                                      bool* out_compressed = nullptr);
     // Drops a hold from acquire_texture; other textures are released outright.
     void release_texture(SDL_GPUTexture* texture);
+    // A colour target of w x h (kColorFormat, one level, one sample) the 2D renderer can draw (wrap_texture); null when it
+    // could not be made. Released with release_texture.
+    SDL_GPUTexture* create_target(int w, int h);
+    // Work recorded together and sent at once (View3D::draw_to's and blur_to's batch_cmd); null when none could be had.
+    SDL_GPUCommandBuffer* begin_batch();
+    void submit_batch(SDL_GPUCommandBuffer* batch);
+    // Waits until the GPU has done all the work sent to it.
+    void wait_idle();
+    // A windowless run on Vulkan: has SDL free the memory of released buffers and textures, which it otherwise does only when
+    // a window's picture is asked for (see gpu_context.cpp).
+    void free_unpresented_memory() const;
     // Before rewriting a texture's texels: takes it out of the sharing when the caller is its
     // only holder (true; it is then the caller's own, released with release_texture as before).
     // False when others hold it too: the caller needs a texture of its own.

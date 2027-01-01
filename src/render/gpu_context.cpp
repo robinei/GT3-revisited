@@ -1234,6 +1234,43 @@ PreparedTexture prepare_texture(BlockFormat compressed, u32 w, u32 h, const u32*
     return p;
 }
 
+SDL_GPUTexture* GpuContext::create_target(int w, int h) {
+    if (w <= 0 || h <= 0) return nullptr;
+    SDL_GPUTextureCreateInfo ti{};
+    ti.type = SDL_GPU_TEXTURETYPE_2D;
+    ti.format = kColorFormat;
+    ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ti.width = u32(w), ti.height = u32(h);
+    ti.layer_count_or_depth = 1;
+    ti.num_levels = 1;
+    ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    return SDL_CreateGPUTexture(device_, &ti);
+}
+
+SDL_GPUCommandBuffer* GpuContext::begin_batch() { return SDL_AcquireGPUCommandBuffer(device_); }
+
+void GpuContext::submit_batch(SDL_GPUCommandBuffer* batch) {
+    if (batch) SDL_SubmitGPUCommandBuffer(batch);
+}
+
+void GpuContext::wait_idle() { SDL_WaitForGPUIdle(device_); }
+
+// With a window claimed, SDL's Vulkan backend frees the memory of released buffers and textures only in a submit that asked for
+// the window's picture. A windowless run presents nothing, so its transfer buffers' memory grew until the device was lost. An
+// empty command buffer asks instead: a hidden window has no picture to give, and nothing waits for the display. (The other
+// backends free theirs in any submit, and might wait for the display here.)
+void GpuContext::free_unpresented_memory() const {
+    const char* driver = gles() ? nullptr : driver_name();
+    if (!driver || std::strcmp(driver, "vulkan") != 0) return;
+    SDL_Window* window = SDL_GetRenderWindow(renderer2d()); // (none with a headset: nothing claimed by the renderer)
+    if (!window || !(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN)) return;
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd) return;
+    SDL_GPUTexture* none = nullptr;
+    SDL_AcquireGPUSwapchainTexture(cmd, window, &none, nullptr, nullptr);
+    SDL_SubmitGPUCommandBuffer(cmd);
+}
+
 void GpuContext::release_texture(SDL_GPUTexture* t) {
     if (!t) return;
     auto it = shared_textures_.find(t);
