@@ -303,13 +303,16 @@ int DiscChooser::update(const MenuInput& m, std::span<const MenuAction> actions,
     if (can_quit && m.pressed(PadButton::Triangle)) return kQuit;
     std::vector<int> keys;
     if (!badge.empty()) keys.push_back(kUpdates);
-    keys.push_back(kBrowse);
+    if (can_browse) keys.push_back(kBrowse);
     if (settings) keys.push_back(kSettings);
     if (can_quit) keys.push_back(kQuit);
-    if (focus_ == 0 && discs.empty()) focus_ = kBrowse;
-    if (focus_ != 0 && std::find(keys.begin(), keys.end(), focus_) == keys.end()) focus_ = kBrowse;
-    if (m.horizontal() && !discs.empty()) focus_ = m.horizontal() > 0 ? 0 : kBrowse;
-    if (focus_ != 0 && m.vertical()) {
+    // (the left column's first action; the list when there is none, or when the discs are all there is to choose)
+    const int home = keys.empty() ? 0 : keys.front();
+    if (!can_browse && focus_ == kBrowse && !discs.empty()) focus_ = 0;
+    if (focus_ == 0 && discs.empty()) focus_ = home;
+    if (focus_ != 0 && std::find(keys.begin(), keys.end(), focus_) == keys.end()) focus_ = home;
+    if (m.horizontal() && !discs.empty()) focus_ = m.horizontal() > 0 ? 0 : home;
+    if (focus_ != 0 && m.vertical() && !keys.empty()) {
         const int n = int(keys.size()), at = int(std::find(keys.begin(), keys.end(), focus_) - keys.begin());
         focus_ = keys[size_t((at + m.vertical() + n) % n)];
     }
@@ -344,7 +347,7 @@ void DiscChooser::render(Ui& ui) {
     const float split = std::floor(body.w * 0.43f);
     const float margin = std::clamp(body.w * 0.033f, 12.0f, 36.0f);
     const float pitch = ui.touch() ? 48.0f : 40.0f;
-    const float rows = float(1 + int(settings) + int(can_quit));
+    const float rows = float(int(can_browse) + int(settings) + int(can_quit));
     float y = body.y + std::clamp((body.h - pitch * rows - 54) / 2, 1.0f, 46.0f);
     const float x = body.x + margin, w = split - 2 * margin;
     ui.label({x, y, w, 32}, game, 22, p.ink, 0, FontFace::Title);
@@ -359,7 +362,7 @@ void DiscChooser::render(Ui& ui) {
         ui.label({r.x + 41, r.y, r.w - 48, pitch}, name, 17, p.ink);
         y += pitch;
     };
-    action(kBrowse, "Open disc image", MenuIcon::Disc);
+    if (can_browse) action(kBrowse, "Open disc image", MenuIcon::Disc);
     if (settings) action(kSettings, "Settings", MenuIcon::Settings);
     if (can_quit) action(kQuit, "Quit", MenuIcon::Tools);
     UiRect area{body.x + split, body.y, body.w - split, body.h};
@@ -369,15 +372,16 @@ void DiscChooser::render(Ui& ui) {
         float top = area.y + std::min(48.0f, area.h * 0.15f);
         ui.label({left, top, room, 30}, "Disc library", 21, p.key, 0, FontFace::Title);
         top += 42;
-        const std::string help = ui.touch() ? "Choose an ISO or CHD from your own disc." :
-                                               "Open an ISO or CHD from your own disc, or drop the file here.";
+        const std::string help = !folder_hint.empty() ? "Copy an ISO or CHD of your own disc to " + folder_hint + "." :
+                                 ui.touch()            ? "Choose an ISO or CHD from your own disc." :
+                                                         "Open an ISO or CHD from your own disc, or drop the file here.";
         for (const auto& line : Ui::wrap(help + " Keep the file available while you play.", room * Ui::kBodyEm / 16)) {
             ui.label({left, top, room, 20}, line, 16, p.text);
             top += 20;
         }
     } else {
         ui.fill(area.x, area.y, area.w, 36, p.light);
-        ui.label({area.x + 14, area.y, area.w - 28, 36}, "Recent discs", 16, p.key, 0, FontFace::Title);
+        ui.label({area.x + 14, area.y, area.w - 28, 36}, can_browse ? "Recent discs" : "Discs", 16, p.key, 0, FontFace::Title);
         area.y += 36;
         area.h -= 36;
         list_.draw(ui, area, int(discs.size()), [&](int i, UiRect r, bool selected, bool pressed) {

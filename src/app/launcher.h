@@ -23,6 +23,9 @@ public:
     std::vector<Disc> discs;
     std::string title, game, version, badge, error;
     bool can_quit = true, settings = false;
+    // Without file windows (platform::file_windows()): no "Open disc image", and the empty library names where discs go.
+    bool can_browse = true;
+    std::string folder_hint;
     int update(const MenuInput& menu, std::span<const MenuAction> pointer, double dt);
     void render(Ui& ui);
     bool clickable(float x, float y) const { return hits_.at(x, y) || list_.at(x, y) >= 0; }
