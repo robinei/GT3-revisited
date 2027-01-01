@@ -38,6 +38,9 @@ enum Dir { kL, kU, kR, kD, kLR, kUD, kAll };
 } // namespace
 
 PadFamily pad_family(SDL_GamepadType type) {
+#if defined(__vita__)
+    return PadFamily::PlayStation; // (the handheld's own buttons, which SDL types as no family, or a PS TV's DualShock)
+#endif
     switch (type) {
     case SDL_GAMEPAD_TYPE_PS3:
     case SDL_GAMEPAD_TYPE_PS4:
@@ -60,6 +63,11 @@ std::string pad_button_glyph(PadFamily family, SDL_GamepadType type, SDL_Gamepad
     case SDL_GAMEPAD_BUTTON_EAST:
     case SDL_GAMEPAD_BUTTON_WEST:
     case SDL_GAMEPAD_BUTTON_NORTH:
+        if (ps) // (by position: a PlayStation pad's labels say the same, and the Vita's own buttons are labelled A/B/X/Y)
+            return g(b == SDL_GAMEPAD_BUTTON_SOUTH  ? pf::kCross
+                     : b == SDL_GAMEPAD_BUTTON_EAST ? pf::kCircle
+                     : b == SDL_GAMEPAD_BUTTON_WEST ? pf::kSquare
+                                                    : pf::kTriangle);
         switch (label) {
         case SDL_GAMEPAD_BUTTON_LABEL_A: return g(pf::kXboxA);
         case SDL_GAMEPAD_BUTTON_LABEL_B: return g(pf::kXboxB);
