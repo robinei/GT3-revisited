@@ -5,6 +5,7 @@
 #include "base/texel_hash.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -172,6 +173,126 @@ void compute_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, c
     }
 }
 
+} // namespace gpu_model_internal
+
+bool GpuModel::tight_alpha_proof() {
+#if defined(__vita__)
+    return true;
+#else
+    static const bool on = [] {
+        const char* e = std::getenv("GT3R_TIGHT_ALPHA");
+        return e && *e == '1';
+    }();
+    return on;
+#endif
+}
+
+namespace gpu_model_internal {
+
+void tighten_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const std::vector<scene::Vertex>& vertices,
+                                      std::vector<u32>& indices, const std::vector<scene::Texture>& textures) {
+    // The texels a bilinear read between two coordinates of an axis takes: [lo, hi] texels of `n`, wrapped or clamped;
+    // false for the whole axis. `mips`: the coarser levels' texels reach further, by half the span (the level of a
+    // triangle two pixels across; smaller ones are not told from their neighbours).
+    auto span = [](float a, float b, int n, bool clamp, bool mips, int& lo, int& hi) {
+        if (!(a <= b) || !std::isfinite(a) || !std::isfinite(b) || std::fabs(a) > 64.0f || std::fabs(b) > 64.0f) return false;
+        float x0 = a * float(n) - 0.5f, x1 = b * float(n) - 0.5f;
+        if (mips) {
+            const float more = std::max(0.5f * (x1 - x0), 1.0f);
+            x0 -= more, x1 += more;
+        }
+        lo = int(std::floor(x0)), hi = int(std::floor(x1)) + 1;
+        if (clamp) {
+            lo = std::clamp(lo, 0, n - 1), hi = std::clamp(hi, 0, n - 1);
+            return true;
+        }
+        return hi - lo + 1 < n; // (else every texel of the axis, wrapped)
+    };
+    constexpr size_t kBudget = size_t(1) << 22; // texels read for one primitive at most (then it keeps what it had)
+    constexpr u8 kSolid = 128;                  // a triangle whose texels are all at or above it goes to the solid part
+    constexpr u32 kSolidLeast = 8;              // the fewest triangles worth a primitive of their own
+    // A cut-out split in two must be one whose triangles' order cannot show: solid, writing its depth, no pass of
+    // the frame alpha, not GS AFAIL's two halves.
+    constexpr u32 kKeepWhole = scene::kAlphaBlend | scene::kAdditive | scene::kMultiplyDest | scene::kAlphaOnly | scene::kDepthOnly |
+                               scene::kNoDepthWrite | scene::kCoplanarOverlay | scene::kGlass | scene::kDestAlphaTest |
+                               scene::kAlphaFailBlend | scene::kFrameAlpha | scene::kDestAlphaAdd;
+    std::vector<u8> least_of; // each triangle's lowest texel alpha (0 where it is not known)
+    std::vector<u32> order;
+    for (GpuModel::MeshInfo& m : meshes) {
+        if (m.primitive_tex_min_alpha.size() != m.primitives.size()) continue;
+        const bool lists = m.primitive_spheres.size() == m.primitives.size() && m.primitive_min_alpha.size() == m.primitives.size();
+        for (size_t pi = 0; pi < m.primitives.size(); ++pi) {
+            const scene::Primitive p = m.primitives[pi];
+            const u8 had = m.primitive_tex_min_alpha[pi];
+            if (!(p.flags & scene::kAlphaTest) || had == 255 || p.texture < 0 || size_t(p.texture) >= textures.size()) continue;
+            const scene::Texture& t = textures[size_t(p.texture)];
+            const int w = int(t.width), h = int(t.height);
+            if (w <= 0 || h <= 0 || t.rgba.size() < size_t(w) * size_t(h)) continue;
+            const size_t first = size_t(m.index_offset) + p.first_index;
+            if (p.index_count < 3 || first + p.index_count > indices.size()) continue;
+            const bool clamp_u = t.clamp_u || (p.flags & scene::kClampU), clamp_v = t.clamp_v || (p.flags & scene::kClampV);
+            const bool mips = !t.no_mips && !t.nearest;
+            const u32* const texels = t.rgba.data();
+            const u32 triangles = p.index_count / 3;
+            least_of.assign(triangles, 0);
+            size_t read = 0;
+            u32 solid = 0;
+            u8 least = 255, solid_least = 255;
+            for (u32 k = 0; k < triangles && read <= kBudget; ++k) {
+                float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                bool ok = true;
+                for (int c = 0; c < 3 && ok; ++c) {
+                    const size_t vi = size_t(s64(indices[first + 3 * size_t(k) + size_t(c)]) + m.vertex_offset);
+                    if (vi >= vertices.size()) {
+                        ok = false;
+                        break;
+                    }
+                    const float* uv = vertices[vi].uv;
+                    if (c == 0) u0 = u1 = uv[0], v0 = v1 = uv[1];
+                    else u0 = std::min(u0, uv[0]), u1 = std::max(u1, uv[0]), v0 = std::min(v0, uv[1]), v1 = std::max(v1, uv[1]);
+                }
+                int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+                u8 tri = 0;
+                if (ok && span(u0, u1, w, clamp_u, mips, x0, x1) && span(v0, v1, h, clamp_v, mips, y0, y1)) {
+                    read += size_t(x1 - x0 + 1) * size_t(y1 - y0 + 1);
+                    // (Wrapped: a row's texels in two runs at most.)
+                    const int xa = ((x0 % w) + w) % w, xn = x1 - x0 + 1;
+                    const int run1 = std::min(xn, w - xa), run2 = xn - run1;
+                    tri = 255;
+                    for (int y = y0; y <= y1 && tri > had; ++y) {
+                        const u32* row = texels + size_t(((y % h) + h) % h) * size_t(w);
+                        tri = std::min(tri, run_min_alpha(row + xa, size_t(run1)));
+                        if (run2 > 0) tri = std::min(tri, run_min_alpha(row, size_t(run2)));
+                    }
+                }
+                tri = std::max(tri, had); // (the region's or the texture's own least: what it had)
+                least_of[k] = tri, least = std::min(least, tri);
+                if (tri >= kSolid) ++solid, solid_least = std::min(solid_least, tri);
+            }
+            if (read > kBudget) continue;
+            if (least > had) m.primitive_tex_min_alpha[pi] = least;
+            // The solid triangles apart, before the rest, each part in its own order.
+            if (least >= kSolid || solid < kSolidLeast || solid == triangles || (p.flags & kKeepWhole) || !lists) continue;
+            order.clear();
+            for (int part = 0; part < 2; ++part)
+                for (u32 k = 0; k < triangles; ++k)
+                    if ((least_of[k] >= kSolid) == (part == 0))
+                        order.insert(order.end(), indices.begin() + ptrdiff_t(first + 3 * size_t(k)), indices.begin() + ptrdiff_t(first + 3 * size_t(k) + 3));
+            std::copy(order.begin(), order.end(), indices.begin() + ptrdiff_t(first));
+            scene::Primitive rest = p;
+            m.primitives[pi].index_count = 3 * solid;
+            rest.first_index = p.first_index + 3 * solid, rest.index_count = 3 * (triangles - solid);
+            m.primitive_tex_min_alpha[pi] = solid_least;
+            // (Each part keeps the whole's sphere and least vertex alpha: both hold for a part of it.)
+            m.primitives.insert(m.primitives.begin() + ptrdiff_t(pi) + 1, rest);
+            m.primitive_spheres.insert(m.primitive_spheres.begin() + ptrdiff_t(pi) + 1, m.primitive_spheres[pi]);
+            m.primitive_min_alpha.insert(m.primitive_min_alpha.begin() + ptrdiff_t(pi) + 1, m.primitive_min_alpha[pi]);
+            m.primitive_tex_min_alpha.insert(m.primitive_tex_min_alpha.begin() + ptrdiff_t(pi) + 1, least);
+            ++pi; // (the rest: done)
+        }
+    }
+}
+
 void compute_primitive_states(std::vector<GpuModel::MeshInfo>& meshes) {
     // The primitives seen so far, each with its indices taken off, by a hash of a few of their fields: equal ones
     // (scene::Primitive's own ==, so a field added there is compared here) take the first one's number.
@@ -259,6 +380,7 @@ GpuModel::Prepared GpuModel::prepare(BlockFormat format, const scene::Model& mod
     Prepared p;
     assemble(model.meshes, model.textures.size(), wireframe, p.vertices, p.indices, p.meshes);
     compute_primitive_tex_min_alphas(p.meshes, model.textures);
+    if (GpuModel::tight_alpha_proof()) tighten_primitive_tex_min_alphas(p.meshes, p.vertices, p.indices, model.textures);
     compute_primitive_states(p.meshes);
     p.index16 = fits_u16(model.meshes, p.indices);
     if (p.index16) {

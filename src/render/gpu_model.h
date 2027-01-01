@@ -121,6 +121,12 @@ public:
     };
     const Geometry* geometry() const { return keep_ ? &geometry_ : nullptr; }
     void keep_geometry() { keep_ = true; }
+    // Whether the alpha-tested primitives' lowest texel alpha (MeshInfo::primitive_tex_min_alpha) is also sought among
+    // the texels their own triangles read, and the triangles that reach no hole drawn as a primitive of their own
+    // (gpu_model_internal's tighten_primitive_tex_min_alphas): on the PS Vita, where a draw that may discard loses the
+    // GPU's hidden surface removal; elsewhere only with GT3R_TIGHT_ALPHA=1 (a check of it), so the desktop's pictures
+    // and draws stay as they are. View3D's depth pre-pass then takes the cut-outs proven whole as well.
+    static bool tight_alpha_proof();
 
     struct MeshInfo {
         Mat4 transform;

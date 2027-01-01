@@ -30,6 +30,15 @@ inline void bake_indices(const std::vector<GpuModel::MeshInfo>& meshes, const st
     }
 }
 void compute_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const std::vector<scene::Texture>& textures);
+// With GpuModel::tight_alpha_proof, after compute_primitive_tex_min_alphas, with the model's vertices and indices as assemble left them (each mesh's
+// indices its own, from MeshInfo::index_offset; its vertices from vertex_offset): MeshInfo::primitive_tex_min_alpha of
+// each scene::kAlphaTest primitive raised to the lowest alpha among the texels its triangles' texture coordinates
+// reach, where that is higher. A page shared by a car's parts has holes for a grille or a window frame; the panels
+// that read none of them then pass the alpha test everywhere (View3D's alpha_always_passes) and are drawn without it.
+// A solid cut-out of which only some triangles reach a hole is split: those that reach none become a primitive of their
+// own before the rest (the indices reordered within the primitive's range, the primitives after it one further on).
+void tighten_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const std::vector<scene::Vertex>& vertices,
+                                      std::vector<u32>& indices, const std::vector<scene::Texture>& textures);
 // GpuModel::MeshInfo::primitive_state of every mesh.
 void compute_primitive_states(std::vector<GpuModel::MeshInfo>& meshes);
 

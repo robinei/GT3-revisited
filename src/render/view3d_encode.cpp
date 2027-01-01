@@ -1146,11 +1146,21 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     auto depth_prepass = [&] {
         constexpr u32 kSkip = scene::kAlphaTest | scene::kDestAlphaTest | scene::kNoDepthWrite | scene::kCoplanarOverlay |
                               scene::kGlass | scene::kAlphaFailBlend;
+        // With GpuModel's tighter proof (GpuModel::tight_alpha_proof: the PS Vita), a cut-out whose alpha test
+        // no fragment can fail is an opaque pass here too, as its colour draw will find it (draw_prim_one's elision).
+        const bool proven = GpuModel::tight_alpha_proof();
         for (size_t i = vis.size(); i-- > 0;) {
             const Visible& v = vis[i];
             if (!v.prepass || v.copies > 0 || !model_order(v)) continue;
-            for (const scene::Primitive& p : v.mesh->primitives)
-                if (!prim_blended(p) && !(p.flags & kSkip) && !hole_split(p)) draw_prim(v, p, 5);
+            for (const scene::Primitive& p : v.mesh->primitives) {
+                if (prim_blended(p) || hole_split(p)) continue;
+                if (p.flags & kSkip) {
+                    if (!proven || (p.flags & (kSkip & ~u32(scene::kAlphaTest))) || (p.flags & scene::kEnvironmentMap) || v.item->texture ||
+                        !alpha_always_passes(v, p, size_t(&p - v.mesh->primitives.data()), p.alpha_ref >= 0 ? p.alpha_ref : opt.alpha_ref))
+                        continue;
+                }
+                draw_prim(v, p, 5);
+            }
         }
     };
     bool prepassed = !solid;

@@ -61,6 +61,7 @@ void GpuModel::build(const scene::Model& model, scene::Model* taken, bool wirefr
     std::vector<u32> indices;
     assemble(model.meshes, model.textures.size(), wireframe, vertices, indices, meshes_);
     compute_primitive_tex_min_alphas(meshes_, model.textures);
+    if (GpuModel::tight_alpha_proof()) tighten_primitive_tex_min_alphas(meshes_, vertices, indices, model.textures);
     compute_primitive_states(meshes_);
     index_nodes();
     vertex_count_ = vertices.size();
@@ -205,9 +206,22 @@ void GpuModel::upload(const std::vector<scene::Vertex>& vertices, const std::vec
 
 bool GpuModel::stage(const Upload* uploads, int count) { return ctx_->write_buffers(uploads, count, staging_); }
 
+// The vertices change: what tighten_primitive_tex_min_alphas found from their texture coordinates no longer holds, so
+// those primitives go back to their texture's lowest alpha (a few small models a frame: the sky, the smoke, the signs).
+static void loosen_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const std::vector<GpuModel::TextureInfo>& textures) {
+    if (!GpuModel::tight_alpha_proof()) return;
+    for (GpuModel::MeshInfo& m : meshes)
+        for (size_t pi = 0; pi < m.primitives.size() && pi < m.primitive_tex_min_alpha.size(); ++pi) {
+            const scene::Primitive& p = m.primitives[pi];
+            if ((p.flags & scene::kAlphaTest) && p.texture >= 0 && size_t(p.texture) < textures.size())
+                m.primitive_tex_min_alpha[pi] = std::min(m.primitive_tex_min_alpha[pi], textures[size_t(p.texture)].min_alpha);
+        }
+}
+
 bool GpuModel::update_vertices(const std::vector<scene::Vertex>& all) {
     if (!vertices_ || all.size() != vertex_count_) return false;
     if (same_update(all)) return true;
+    loosen_tex_min_alphas(meshes_, textures());
     const Upload u{vertices_, all.data(), u32(all.size() * sizeof(scene::Vertex))};
     if (keep_) geometry_.vertices = all, geometry_.fill_positions();
     const bool ok = stage(&u, 1);
@@ -216,6 +230,7 @@ bool GpuModel::update_vertices(const std::vector<scene::Vertex>& all) {
 }
 
 bool GpuModel::update_vertex_ranges(const VertexRange* ranges, size_t range_count, bool discard_rest) {
+    loosen_tex_min_alphas(meshes_, textures());
     if (!vertices_ || (range_count > 0 && !ranges)) return false;
     if (range_count == 0) return true;
     for (size_t i = 0; i < range_count; ++i) {
