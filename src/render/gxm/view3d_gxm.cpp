@@ -26,6 +26,7 @@ using namespace view3d_internal;
 
 View3D::~View3D() {
     release_target();
+    release_offscreen();
     gpu3d().release_texture(placeholder_cube_);
     gpu3d().release_texture(cube_);
     gpu3d().release_texture(cube_copy_);
@@ -68,8 +69,11 @@ void View3D::flush_batch() {
     pending_cmd_ = nullptr;
 }
 
+// Grown, never shrunk (as the desktop's): the view draws into its corner (used_w_ x used_h_), so a view switching between
+// the whole screen and the letterbox's rect keeps one target instead of making a new one each time.
 bool View3D::ensure_target(SDL_Renderer* renderer, int w, int h) {
-    if (w == width_ && h == height_ && wrapper_) return true;
+    if (w <= width_ && h <= height_ && wrapper_) return true;
+    w = std::max(w, width_), h = std::max(h, height_);
     release_target();
     color_ = gpu3d().create_texture(unsigned(w), unsigned(h), 1, true);
     if (!color_) return false;
@@ -88,15 +92,20 @@ void View3D::release_target() {
     wrapper_ = nullptr;
     gpu3d().release_texture(color_);
     color_ = nullptr;
+    composed_ = {};
+    drawn_.drawn = false;
+    accum_count_ = 0;
+    width_ = height_ = 0;
+}
+
+// The off-screen slots (render_offscreen) outlive the view's target, as on the desktop: a slot's picture may already be in
+// the frame's items (the wet road's reflection) when the view's target is remade, and its texture must not go first.
+void View3D::release_offscreen() {
     for (Offscreen& o : offscreen_) {
         ctx_.forget_target(o.color);
         gpu3d().release_texture(o.color);
         o = {};
     }
-    composed_ = {};
-    drawn_.drawn = false;
-    accum_count_ = 0;
-    width_ = height_ = 0;
 }
 
 void View3D::release_dof_levels() {}
