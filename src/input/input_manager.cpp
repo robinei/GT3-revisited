@@ -860,12 +860,13 @@ std::optional<float> InputManager::read_source(const Player& p, const Device* de
     case InputSource::Kind::Mouse:
         if (!keyboard) return std::nullopt;
         return (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(src.code)) ? 1.0f : 0.0f;
-    case InputSource::Kind::PadButton:
-        if (!dev || !dev->gamepad || !SDL_GamepadHasButton(dev->gamepad, SDL_GamepadButton(src.code))) return std::nullopt;
-        return SDL_GetGamepadButton(dev->gamepad, SDL_GamepadButton(src.code)) ? 1.0f : 0.0f;
+    case InputSource::Kind::PadButton: // (snapshot_pads)
+        if (!dev || !dev->gamepad || src.code < 0 || src.code >= 32 || !(dev->has_buttons >> src.code & 1)) return std::nullopt;
+        return (dev->buttons >> src.code & 1) ? 1.0f : 0.0f;
     case InputSource::Kind::PadAxis:
-        if (!dev || !dev->gamepad || !SDL_GamepadHasAxis(dev->gamepad, SDL_GamepadAxis(src.code))) return std::nullopt;
-        return normalize_axis(SDL_GetGamepadAxis(dev->gamepad, SDL_GamepadAxis(src.code)));
+        if (!dev || !dev->gamepad || src.code < 0 || src.code >= SDL_GAMEPAD_AXIS_COUNT || !(dev->has_axes >> src.code & 1))
+            return std::nullopt;
+        return normalize_axis(dev->axes[size_t(src.code)]);
     case InputSource::Kind::JoyButton:
         if (!dev || src.code >= SDL_GetNumJoystickButtons(dev->joystick)) return std::nullopt;
         return SDL_GetJoystickButton(dev->joystick, src.code) ? 1.0f : 0.0f;
@@ -879,6 +880,24 @@ std::optional<float> InputManager::read_source(const Player& p, const Device* de
     case InputSource::Kind::MouseAxis: return mouse_axis_[src.code == 1 ? 1 : 0];
     }
     return std::nullopt;
+}
+
+void InputManager::snapshot_pads() {
+    static_assert(SDL_GAMEPAD_BUTTON_COUNT <= 32 && SDL_GAMEPAD_AXIS_COUNT <= 32);
+    for (Device& d : devices_) {
+        d.has_buttons = d.buttons = d.has_axes = 0;
+        if (!d.gamepad) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (SDL_GamepadHasButton(d.gamepad, SDL_GamepadButton(b))) {
+                d.has_buttons |= 1u << b;
+                if (SDL_GetGamepadButton(d.gamepad, SDL_GamepadButton(b))) d.buttons |= 1u << b;
+            }
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a)
+            if (SDL_GamepadHasAxis(d.gamepad, SDL_GamepadAxis(a))) {
+                d.has_axes |= 1u << a;
+                d.axes[size_t(a)] = SDL_GetGamepadAxis(d.gamepad, SDL_GamepadAxis(a));
+            }
+    }
 }
 
 void InputManager::note_moved_axes() {
@@ -1048,6 +1067,7 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
 }
 
 void InputManager::update(double dt) {
+    snapshot_pads(); // (read_source reads these: every caller is below)
     if (capturing_ && chord_capture_) {
         update_chord_capture();
     } else if (capturing_) {

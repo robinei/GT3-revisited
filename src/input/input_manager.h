@@ -361,6 +361,11 @@ private:
         u32 moved_axes = 0; // axes seen away from where they started (note_moved_axes)
         bool dualsense = false; // a PlayStation 5 controller (Modern rumble's mix for it, dualsense_rumble)
         std::string serial, path; // for device tags (DeviceId); empty when not reported
+        // The gamepad's buttons and axes as update() found them (snapshot_pads): one read of each a frame, where each binding
+        // reading its own took SDL's joystick lock and object check every time (5 ms a frame on a PlayStation Vita).
+        u32 has_buttons = 0, buttons = 0; // bit per SDL_GamepadButton
+        u32 has_axes = 0;                 // bit per SDL_GamepadAxis
+        std::array<Sint16, SDL_GAMEPAD_AXIS_COUNT> axes{};
     };
     struct Player {
         std::string device_filter = "auto"; // [playerN] controller
@@ -414,6 +419,7 @@ private:
     std::string capture_tag(SDL_JoystickID id) const; // empty for the capturing player's Controller
     const Device* tagged_steering(const Player& p) const; // a tagged wheel Steer is bound to
     bool wheel_source(const Player& p, const InputSource& source) const; // a wheel's axis
+    void snapshot_pads(); // each gamepad's buttons and axes, once an update (Device::buttons)
     void note_moved_axes();
     bool idle_centred(const Player& p, const Device* dev, const InputSource& source) const;
     bool wheel_steering(const Player& p) const;
