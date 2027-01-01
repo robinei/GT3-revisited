@@ -1,0 +1,131 @@
+#pragma once
+// The Vita's 3D on its GXM device (docs/VITA.md in GT4 Revisited, "The native 3D"): the objects behind SDL_GPU's handle types,
+// which the renderer's classes (GpuContext, GpuModel, View3D) hold through the same pointers as on the desktop, and Gpu3D,
+// what those classes' Vita halves share: memory, programs, pipelines and scenes on the 2D renderer's device.
+//
+// SDL declares the handle types and defines none but SDL_GPUDevice (its Vita build has no GPU backend), so they are defined
+// here. GpuContext::device() is an opaque pointer that never reaches SDL.
+#if defined(__vita__)
+#include "base/bytes.h"
+#include "render/gxm/gxm_device.h"
+#include "render/pipeline_state.h"
+
+#include <SDL3/SDL_gpu.h>
+#include <psp2/gxm.h>
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+struct SDL_GPUTexture {
+    SceGxmTexture gxm{};
+    gt3r::render::gxm::Pool* pool = nullptr; // data's (null: memory not this texture's own)
+    void* data = nullptr;
+    size_t bytes = 0;
+    unsigned width = 0, height = 0, levels = 1;
+    unsigned stride = 0; // bytes a row of level 0
+    SceGxmTextureFormat format = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+    bool cube = false;
+    // A render target (GpuContext::create_target, View3D's): the colour surface over `data`, and the depth and stencil
+    // surface its 3D scenes draw with (none stored: its contents stay on the chip).
+    gt3r::render::gxm::Surface surface{};
+    SceGxmDepthStencilSurface depth{};
+    gt3r::render::gxm::Pool* depth_pool = nullptr;
+    void* depth_data = nullptr;
+    uint64_t last_frame = 0; // the last frame whose draws used it (0: none)
+};
+
+struct SDL_GPUBuffer {
+    gt3r::render::gxm::Pool* pool = nullptr;
+    void* data = nullptr;
+    gt3r::u32 size = 0;      // bytes, as the GPU holds them
+    bool vertices = false;   // scene::Vertex written as gxm::CompactVertex (GpuContext::write_buffers)
+    uint64_t last_frame = 0; // (as SDL_GPUTexture's)
+};
+
+struct SDL_GPUSampler {
+    SceGxmTextureAddrMode u = SCE_GXM_TEXTURE_ADDR_REPEAT, v = SCE_GXM_TEXTURE_ADDR_REPEAT;
+    SceGxmTextureFilter min = SCE_GXM_TEXTURE_FILTER_LINEAR, mag = SCE_GXM_TEXTURE_FILTER_LINEAR;
+    SceGxmTextureMipFilter mip = SCE_GXM_TEXTURE_MIP_FILTER_ENABLED;
+};
+
+struct SDL_GPUGraphicsPipeline {
+    SceGxmVertexProgram* vertex16 = nullptr; // for 16-bit indices (a GXM stream names its index width)
+    SceGxmVertexProgram* vertex32 = nullptr;
+    SceGxmFragmentProgram* fragment = nullptr;
+    SceGxmPrimitiveType primitive = SCE_GXM_PRIMITIVE_TRIANGLES;
+    SceGxmCullMode cull = SCE_GXM_CULL_NONE;
+    SceGxmDepthFunc depth_func = SCE_GXM_DEPTH_FUNC_ALWAYS;
+    SceGxmDepthWriteMode depth_write = SCE_GXM_DEPTH_WRITE_DISABLED;
+    int bias_factor = 0, bias_units = 0;
+    SceGxmStencilFunc stencil_func = SCE_GXM_STENCIL_FUNC_ALWAYS;
+    SceGxmStencilOp stencil_fail = SCE_GXM_STENCIL_OP_KEEP, depth_fail = SCE_GXM_STENCIL_OP_KEEP, stencil_pass = SCE_GXM_STENCIL_OP_KEEP;
+    gt3r::u8 stencil_compare = 0, stencil_write = 0;
+};
+
+namespace gt3r::render::gxm {
+
+class Renderer2D;
+
+// The vertices as the Vita's GPU holds them: 28 bytes, not scene::Vertex's 36 (the normal as signed bytes).
+struct CompactVertex {
+    float pos[3];
+    s8 normal[4];
+    float uv[2];
+    u32 color;
+};
+static_assert(sizeof(CompactVertex) == 28);
+void compact_vertices(const void* scene_vertices, size_t count, CompactVertex* out);
+// A buffer of `bytes` of scene::Vertex: its size as CompactVertex.
+inline u32 compact_size(u32 bytes) { return bytes / 36u * u32(sizeof(CompactVertex)); }
+
+class Gpu3D {
+public:
+    bool create(Renderer2D* r2d);
+    void destroy();
+    bool ready() const { return r2d_ != nullptr; }
+    Device& device();
+    Renderer2D& renderer2d() { return *r2d_; }
+
+    // Textures: RGBA8 (memory order R, G, B, A), `levels` of them (level k half level k - 1's size, rows a multiple of
+    // 8 texels), in video memory where there is room. A target has a colour surface and a depth and stencil surface.
+    SDL_GPUTexture* create_texture(unsigned w, unsigned h, unsigned levels, bool target = false, bool cube = false);
+    void release_texture(SDL_GPUTexture* t);
+    // Before rewriting `t`: moved to new memory when a frame the GPU has not finished draws with it (`cycle`), or that
+    // frame waited for (not `cycle`, or a target).
+    bool prepare_write(SDL_GPUTexture* t, bool cycle);
+    // Level `level` (of cube face `face`) from `rgba`: its width x height texels, tightly packed.
+    void write_level(SDL_GPUTexture* t, unsigned level, unsigned face, const u32* rgba);
+    static unsigned level_stride(unsigned w) { return (w + 7u) / 8u * 8u * 4u; }
+
+    SDL_GPUBuffer* create_buffer(u32 bytes, bool vertices);
+    void release_buffer(SDL_GPUBuffer* b);
+    // `bytes` of `data` at `offset` (both in scene::Vertex's units for a vertex buffer), as write_buffers asks.
+    bool write_buffer(SDL_GPUBuffer* b, const void* data, u32 bytes, u32 offset, bool cycle);
+
+    SDL_GPUGraphicsPipeline* pipeline(const PipelineKey& key);
+    size_t pipeline_count() const { return pipelines_.size(); }
+
+    // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
+    void begin_scene(SDL_GPUTexture* target, int w, int h);
+    void end_scene();
+
+    // The frame a draw now belongs to (what last_frame records).
+    uint64_t frame() const;
+    bool in_use(uint64_t last_frame) const;
+
+private:
+    Renderer2D* r2d_ = nullptr;
+    SceGxmShaderPatcherId vertex_ids_[5] = {};    // by VertexStage
+    SceGxmShaderPatcherId fragment_ids_[17] = {}; // by FragmentStage
+    std::unordered_map<u64, SDL_GPUGraphicsPipeline*> pipelines_;
+    SceGxmVertexProgram* vertex_programs_[5][2] = {}; // by VertexStage, for 16-bit and 32-bit indices
+    void* alloc(size_t bytes, size_t align, Pool*& pool, bool video_first);
+    SDL_GPUGraphicsPipeline* make_pipeline(const PipelineKey& key);
+};
+
+Gpu3D& gpu3d();
+
+} // namespace gt3r::render::gxm
+
+#endif

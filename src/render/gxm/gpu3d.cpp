@@ -1,0 +1,410 @@
+#if defined(__vita__)
+#include "render/gxm/gpu3d.h"
+
+#include "base/log.h"
+#include "render/gxm/renderer2d.h"
+#include "render/gxm/shaders/generated/alpha_fill_f_gxp.h"
+#include "render/gxm/shaders/generated/alpha_zero_f_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_env_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_fast_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_fast_opaque_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_fast_uvr_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_fast_uvr_opaque_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_filter_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_fx_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_depth_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_fast_gxp.h"
+#include "render/gxm/shaders/generated/model_vert_gxp.h"
+#include "render/gxm/shaders/generated/no_color_f_gxp.h"
+#include "scene/model.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+
+namespace gt3r::render::gxm {
+
+static_assert(sizeof(scene::Vertex) == 36, "compact_size assumes scene::Vertex's 36 bytes");
+
+void compact_vertices(const void* scene_vertices, size_t count, CompactVertex* out) {
+    const auto* in = static_cast<const scene::Vertex*>(scene_vertices);
+    auto to_s8 = [](float v) { return s8(std::lround(std::clamp(v, -1.0f, 1.0f) * 127.0f)); };
+    for (size_t i = 0; i < count; ++i) {
+        CompactVertex c;
+        std::memcpy(c.pos, in[i].pos, sizeof c.pos);
+        c.normal[0] = to_s8(in[i].normal[0]), c.normal[1] = to_s8(in[i].normal[1]), c.normal[2] = to_s8(in[i].normal[2]), c.normal[3] = 0;
+        std::memcpy(c.uv, in[i].uv, sizeof c.uv);
+        c.color = in[i].color;
+        std::memcpy(out + i, &c, sizeof c); // (out: uncached memory, written once in order)
+    }
+}
+
+Gpu3D& gpu3d() {
+    static Gpu3D g;
+    return g;
+}
+
+Device& Gpu3D::device() { return r2d_->device(); }
+uint64_t Gpu3D::frame() const { return r2d_->device().frame(); }
+bool Gpu3D::in_use(uint64_t last_frame) const { return last_frame != 0 && !r2d_->device().finished(last_frame); }
+
+namespace {
+
+unsigned resource(const SceGxmProgram* program, const char* name) {
+    const SceGxmProgramParameter* p = sceGxmProgramFindParameterByName(program, name);
+    return p ? sceGxmProgramParameterGetResourceIndex(p) : ~0u;
+}
+
+SceGxmBlendFactor gxm_factor(SDL_GPUBlendFactor f) {
+    switch (f) {
+    case SDL_GPU_BLENDFACTOR_ONE: return SCE_GXM_BLEND_FACTOR_ONE;
+    case SDL_GPU_BLENDFACTOR_SRC_COLOR: return SCE_GXM_BLEND_FACTOR_SRC_COLOR;
+    case SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case SDL_GPU_BLENDFACTOR_DST_COLOR: return SCE_GXM_BLEND_FACTOR_DST_COLOR;
+    case SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    case SDL_GPU_BLENDFACTOR_SRC_ALPHA: return SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+    case SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case SDL_GPU_BLENDFACTOR_DST_ALPHA: return SCE_GXM_BLEND_FACTOR_DST_ALPHA;
+    case SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE: return SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    default: return SCE_GXM_BLEND_FACTOR_ZERO;
+    }
+}
+
+SceGxmBlendFunc gxm_op(SDL_GPUBlendOp op) {
+    switch (op) {
+    case SDL_GPU_BLENDOP_SUBTRACT: return SCE_GXM_BLEND_FUNC_SUBTRACT;
+    case SDL_GPU_BLENDOP_REVERSE_SUBTRACT: return SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT;
+    case SDL_GPU_BLENDOP_MIN: return SCE_GXM_BLEND_FUNC_MIN;
+    case SDL_GPU_BLENDOP_MAX: return SCE_GXM_BLEND_FUNC_MAX;
+    default: return SCE_GXM_BLEND_FUNC_ADD;
+    }
+}
+
+SceGxmDepthFunc gxm_depth(SDL_GPUCompareOp op) {
+    switch (op) {
+    case SDL_GPU_COMPAREOP_NEVER: return SCE_GXM_DEPTH_FUNC_NEVER;
+    case SDL_GPU_COMPAREOP_LESS: return SCE_GXM_DEPTH_FUNC_LESS;
+    case SDL_GPU_COMPAREOP_EQUAL: return SCE_GXM_DEPTH_FUNC_EQUAL;
+    case SDL_GPU_COMPAREOP_LESS_OR_EQUAL: return SCE_GXM_DEPTH_FUNC_LESS_EQUAL;
+    case SDL_GPU_COMPAREOP_GREATER: return SCE_GXM_DEPTH_FUNC_GREATER;
+    case SDL_GPU_COMPAREOP_NOT_EQUAL: return SCE_GXM_DEPTH_FUNC_NOT_EQUAL;
+    case SDL_GPU_COMPAREOP_GREATER_OR_EQUAL: return SCE_GXM_DEPTH_FUNC_GREATER_EQUAL;
+    default: return SCE_GXM_DEPTH_FUNC_ALWAYS;
+    }
+}
+
+SceGxmStencilFunc gxm_stencil(SDL_GPUCompareOp op) {
+    switch (op) {
+    case SDL_GPU_COMPAREOP_NEVER: return SCE_GXM_STENCIL_FUNC_NEVER;
+    case SDL_GPU_COMPAREOP_LESS: return SCE_GXM_STENCIL_FUNC_LESS;
+    case SDL_GPU_COMPAREOP_EQUAL: return SCE_GXM_STENCIL_FUNC_EQUAL;
+    case SDL_GPU_COMPAREOP_LESS_OR_EQUAL: return SCE_GXM_STENCIL_FUNC_LESS_EQUAL;
+    case SDL_GPU_COMPAREOP_GREATER: return SCE_GXM_STENCIL_FUNC_GREATER;
+    case SDL_GPU_COMPAREOP_NOT_EQUAL: return SCE_GXM_STENCIL_FUNC_NOT_EQUAL;
+    case SDL_GPU_COMPAREOP_GREATER_OR_EQUAL: return SCE_GXM_STENCIL_FUNC_GREATER_EQUAL;
+    default: return SCE_GXM_STENCIL_FUNC_ALWAYS;
+    }
+}
+
+SceGxmStencilOp gxm_stencil_op(SDL_GPUStencilOp op) {
+    switch (op) {
+    case SDL_GPU_STENCILOP_ZERO: return SCE_GXM_STENCIL_OP_ZERO;
+    case SDL_GPU_STENCILOP_REPLACE: return SCE_GXM_STENCIL_OP_REPLACE;
+    case SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP: return SCE_GXM_STENCIL_OP_INCR;
+    case SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP: return SCE_GXM_STENCIL_OP_DECR;
+    case SDL_GPU_STENCILOP_INVERT: return SCE_GXM_STENCIL_OP_INVERT;
+    case SDL_GPU_STENCILOP_INCREMENT_AND_WRAP: return SCE_GXM_STENCIL_OP_INCR_WRAP;
+    case SDL_GPU_STENCILOP_DECREMENT_AND_WRAP: return SCE_GXM_STENCIL_OP_DECR_WRAP;
+    default: return SCE_GXM_STENCIL_OP_KEEP;
+    }
+}
+
+} // namespace
+
+bool Gpu3D::create(Renderer2D* r2d) {
+    if (r2d_) return true;
+    r2d_ = r2d;
+    Device& d = device();
+    vertex_ids_[int(VertexStage::Model)] = d.register_program(shaders::model_vert_gxp);
+    vertex_ids_[int(VertexStage::Fast)] = d.register_program(shaders::model_vert_fast_gxp);
+    vertex_ids_[int(VertexStage::Depth)] = d.register_program(shaders::model_vert_depth_gxp);
+    const std::pair<FragmentStage, const unsigned char*> fragments[] = {
+        {FragmentStage::Model, shaders::model_frag_gxp},
+        {FragmentStage::Plain, shaders::model_frag_plain_gxp},
+        {FragmentStage::Opaque, shaders::model_frag_opaque_gxp},
+        {FragmentStage::FastPlain, shaders::model_frag_fast_gxp},
+        {FragmentStage::FastOpaque, shaders::model_frag_fast_opaque_gxp},
+        {FragmentStage::FastUvr, shaders::model_frag_fast_uvr_gxp},
+        {FragmentStage::FastUvrOpaque, shaders::model_frag_fast_uvr_opaque_gxp},
+        {FragmentStage::EnvRefl, shaders::model_frag_env_gxp},
+        {FragmentStage::Fx, shaders::model_frag_fx_gxp},
+        {FragmentStage::Filter, shaders::model_frag_filter_gxp},
+        {FragmentStage::NoColor, shaders::no_color_f_gxp},
+        {FragmentStage::AlphaFill, shaders::alpha_fill_f_gxp},
+        {FragmentStage::AlphaZero, shaders::alpha_zero_f_gxp},
+    };
+    for (const auto& [stage, gxp] : fragments) fragment_ids_[int(stage)] = d.register_program(gxp);
+    if (!vertex_ids_[int(VertexStage::Model)] || !fragment_ids_[int(FragmentStage::Model)]) {
+        LOG_WARN("gxm 3D: the model shaders did not register");
+        r2d_ = nullptr;
+        return false;
+    }
+    // The vertex programs, a pair a stage: for 16-bit and 32-bit indices (a GXM stream names its index width).
+    for (int s = 0; s < 5; ++s) {
+        const SceGxmShaderPatcherId id = vertex_ids_[s];
+        if (!id) continue;
+        const SceGxmProgram* program = sceGxmShaderPatcherGetProgramFromId(id);
+        SceGxmVertexAttribute attrs[4];
+        unsigned n = 0;
+        auto add = [&](const char* name, unsigned offset, SceGxmAttributeFormat format, unsigned components) {
+            const unsigned reg = resource(program, name);
+            if (reg != ~0u) attrs[n++] = {0, uint16_t(offset), uint8_t(format), uint8_t(components), uint16_t(reg)};
+        };
+        add("a_pos", offsetof(CompactVertex, pos), SCE_GXM_ATTRIBUTE_FORMAT_F32, 3);
+        add("a_normal", offsetof(CompactVertex, normal), SCE_GXM_ATTRIBUTE_FORMAT_S8N, 3);
+        add("a_uv", offsetof(CompactVertex, uv), SCE_GXM_ATTRIBUTE_FORMAT_F32, 2);
+        add("a_color", offsetof(CompactVertex, color), SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4);
+        for (int w = 0; w < 2; ++w) {
+            const SceGxmVertexStream stream{sizeof(CompactVertex),
+                                            uint16_t(w ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT)};
+            vertex_programs_[s][w] = d.vertex_program(id, attrs, n, &stream, 1);
+        }
+    }
+    return true;
+}
+
+void Gpu3D::destroy() {
+    for (auto& [k, p] : pipelines_) delete p; // (the patcher's programs go with the device)
+    pipelines_.clear();
+    r2d_ = nullptr;
+}
+
+SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
+    const u64 packed = key.pack();
+    auto it = pipelines_.find(packed);
+    if (it != pipelines_.end()) return it->second;
+    SDL_GPUGraphicsPipeline* p = make_pipeline(key);
+    pipelines_.emplace(packed, p); // (failures too: not tried again every draw)
+    return p;
+}
+
+SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
+    const PipelineState st = pipeline_state(key, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, true);
+    const SceGxmShaderPatcherId vid = vertex_ids_[int(st.vertex)], fid = fragment_ids_[int(st.fragment)];
+    if (!vid || !fid) {
+        LOG_INFO("gxm 3D: no shaders for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
+                 static_cast<unsigned long long>(key.pack()));
+        return nullptr;
+    }
+    SceGxmBlendInfo blend{};
+    const SDL_GPUColorTargetBlendState& b = st.blend;
+    const SDL_GPUColorComponentFlags mask =
+        b.enable_color_write_mask ? b.color_write_mask
+                                  : SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+    blend.colorMask = uint8_t(((mask & SDL_GPU_COLORCOMPONENT_R) ? SCE_GXM_COLOR_MASK_R : 0) | ((mask & SDL_GPU_COLORCOMPONENT_G) ? SCE_GXM_COLOR_MASK_G : 0) |
+                              ((mask & SDL_GPU_COLORCOMPONENT_B) ? SCE_GXM_COLOR_MASK_B : 0) | ((mask & SDL_GPU_COLORCOMPONENT_A) ? SCE_GXM_COLOR_MASK_A : 0));
+    if (b.enable_blend) {
+        blend.colorFunc = gxm_op(b.color_blend_op), blend.alphaFunc = gxm_op(b.alpha_blend_op);
+        blend.colorSrc = gxm_factor(b.src_color_blendfactor), blend.colorDst = gxm_factor(b.dst_color_blendfactor);
+        blend.alphaSrc = gxm_factor(b.src_alpha_blendfactor), blend.alphaDst = gxm_factor(b.dst_alpha_blendfactor);
+    } else {
+        blend.colorFunc = blend.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+        blend.colorSrc = blend.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
+        blend.colorDst = blend.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+    }
+    auto* p = new SDL_GPUGraphicsPipeline;
+    p->fragment = device().fragment_program(fid, vid, &blend);
+    p->vertex16 = vertex_programs_[int(st.vertex)][0];
+    p->vertex32 = vertex_programs_[int(st.vertex)][1];
+    if (!p->fragment || !p->vertex16 || !p->vertex32) {
+        delete p;
+        return nullptr;
+    }
+    p->primitive = st.lines ? SCE_GXM_PRIMITIVE_LINES : SCE_GXM_PRIMITIVE_TRIANGLES;
+    // SDL_GPU's front faces are counter-clockwise with y up; the viewport turns y down (begin_scene).
+    p->cull = st.raster.cull_mode == SDL_GPU_CULLMODE_BACK    ? SCE_GXM_CULL_CW
+              : st.raster.cull_mode == SDL_GPU_CULLMODE_FRONT ? SCE_GXM_CULL_CCW
+                                                              : SCE_GXM_CULL_NONE;
+    const SDL_GPUDepthStencilState& ds = st.depth_stencil;
+    p->depth_func = ds.enable_depth_test ? gxm_depth(ds.compare_op) : SCE_GXM_DEPTH_FUNC_ALWAYS;
+    p->depth_write = ds.enable_depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
+    if (st.raster.enable_depth_bias) {
+        p->bias_units = int(std::lround(st.raster.depth_bias_constant_factor));
+        p->bias_factor = int(std::lround(st.raster.depth_bias_slope_factor * 16.0f));
+    }
+    if (ds.enable_stencil_test) {
+        const SDL_GPUStencilOpState& s = ds.front_stencil_state;
+        p->stencil_func = gxm_stencil(s.compare_op);
+        p->stencil_fail = gxm_stencil_op(s.fail_op), p->depth_fail = gxm_stencil_op(s.depth_fail_op);
+        p->stencil_pass = gxm_stencil_op(s.pass_op);
+        p->stencil_compare = ds.compare_mask, p->stencil_write = ds.write_mask;
+    }
+    return p;
+}
+
+void* Gpu3D::alloc(size_t bytes, size_t align, Pool*& pool, bool video_first) {
+    Device& d = device();
+    Pool* order[2] = {&d.cdram(), &d.main_memory()};
+    if (!video_first) std::swap(order[0], order[1]);
+    for (Pool* p : order)
+        if (void* m = p->allocate(bytes, align)) {
+            pool = p;
+            return m;
+        }
+    pool = nullptr;
+    return nullptr;
+}
+
+SDL_GPUTexture* Gpu3D::create_texture(unsigned w, unsigned h, unsigned levels, bool target, bool cube) {
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) return nullptr;
+    auto* t = new SDL_GPUTexture;
+    t->width = w, t->height = h, t->levels = std::max(levels, 1u), t->cube = cube;
+    t->stride = level_stride(w);
+    size_t bytes = 0;
+    for (unsigned k = 0, lw = w, lh = h; k < t->levels; ++k, lw = std::max(lw / 2, 1u), lh = std::max(lh / 2, 1u))
+        bytes += size_t(level_stride(lw)) * lh;
+    if (cube) bytes *= 6;
+    t->bytes = bytes;
+    t->data = alloc(bytes, 256, t->pool, true);
+    if (!t->data || (target && t->pool != &device().cdram())) {
+        if (t->data) t->pool->release(t->data);
+        delete t;
+        LOG_WARN("gxm 3D: no memory for a %ux%u texture (%zu KB)", w, h, bytes / 1024);
+        return nullptr;
+    }
+    std::memset(t->data, 0, bytes);
+    const int r = cube ? sceGxmTextureInitCube(&t->gxm, t->data, t->format, w, h, t->levels - 1)
+                       : sceGxmTextureInitLinear(&t->gxm, t->data, t->format, w, h, t->levels - 1);
+    if (r < 0) {
+        t->pool->release(t->data);
+        delete t;
+        LOG_WARN("gxm 3D: sceGxmTextureInit %ux%u: %#x", w, h, unsigned(r));
+        return nullptr;
+    }
+    if (target) {
+        t->surface.width = w, t->surface.height = h;
+        t->surface.target = device().render_target(w, h);
+        const unsigned samples = (w + 31u) / 32u * 32u; // (a tiled depth surface's stride: a multiple of 32 samples)
+        Pool* dpool = nullptr;
+        void* depth = alloc(size_t(samples) * ((h + 31u) / 32u * 32u) * 4u, 256, dpool, true);
+        if (!t->surface.target || !depth ||
+            sceGxmColorSurfaceInit(&t->surface.color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                   SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, t->stride / 4, t->data) < 0 ||
+            sceGxmDepthStencilSurfaceInit(&t->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, samples, depth,
+                                          nullptr) < 0) {
+            if (depth) dpool->release(depth);
+            t->pool->release(t->data);
+            delete t;
+            LOG_WARN("gxm 3D: no render target for %ux%u", w, h);
+            return nullptr;
+        }
+        t->depth_pool = dpool, t->depth_data = depth;
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&t->depth, 0.0f); // (the far plane: View3D's depth is reversed)
+        sceGxmDepthStencilSurfaceSetBackgroundStencil(&t->depth, 0);
+        t->surface.depth = &t->depth;
+    }
+    return t;
+}
+
+void Gpu3D::release_texture(SDL_GPUTexture* t) {
+    if (!t) return;
+    Device& d = device();
+    if (t->pool && t->data) d.release_later(*t->pool, t->data);
+    if (t->depth_pool && t->depth_data) d.release_later(*t->depth_pool, t->depth_data);
+    delete t; // (the GPU reads the memory, not this struct)
+}
+
+bool Gpu3D::prepare_write(SDL_GPUTexture* t, bool cycle) {
+    if (!in_use(t->last_frame)) return true;
+    if (!cycle || !t->pool || t->surface.target) {
+        device().finish(); // (rare: a texture rewritten in place while a frame in flight draws with it)
+        return true;
+    }
+    Pool* pool = nullptr;
+    void* data = alloc(t->bytes, 256, pool, true);
+    if (!data) {
+        device().finish();
+        return true;
+    }
+    device().release_later(*t->pool, t->data);
+    t->pool = pool, t->data = data;
+    sceGxmTextureSetData(&t->gxm, data);
+    t->last_frame = 0;
+    return true;
+}
+
+void Gpu3D::write_level(SDL_GPUTexture* t, unsigned level, unsigned face, const u32* rgba) {
+    if (level >= t->levels) return;
+    size_t at = 0, face_bytes = 0;
+    unsigned lw = t->width, lh = t->height;
+    for (unsigned k = 0, w = t->width, h = t->height; k < t->levels; ++k, w = std::max(w / 2, 1u), h = std::max(h / 2, 1u)) {
+        if (k < level) at += size_t(level_stride(w)) * h;
+        if (k == level) lw = w, lh = h;
+        face_bytes += size_t(level_stride(w)) * h;
+    }
+    at += face_bytes * face;
+    auto* dst = static_cast<u8*>(t->data) + at;
+    const unsigned stride = level_stride(lw);
+    for (unsigned y = 0; y < lh; ++y) std::memcpy(dst + size_t(y) * stride, rgba + size_t(y) * lw, size_t(lw) * 4);
+}
+
+SDL_GPUBuffer* Gpu3D::create_buffer(u32 bytes, bool vertices) {
+    auto* b = new SDL_GPUBuffer;
+    b->vertices = vertices;
+    b->size = vertices ? compact_size(bytes) : bytes;
+    b->data = alloc(std::max<u32>(b->size, 16), 16, b->pool, true);
+    if (!b->data) {
+        LOG_WARN("gxm 3D: no memory for a buffer of %u KB", b->size / 1024);
+        delete b;
+        return nullptr;
+    }
+    return b;
+}
+
+void Gpu3D::release_buffer(SDL_GPUBuffer* b) {
+    if (!b) return;
+    if (b->pool && b->data) device().release_later(*b->pool, b->data);
+    delete b;
+}
+
+bool Gpu3D::write_buffer(SDL_GPUBuffer* b, const void* data, u32 bytes, u32 offset, bool cycle) {
+    if (!b || !b->data) return false;
+    const u32 size = b->vertices ? compact_size(bytes) : bytes, at = b->vertices ? compact_size(offset) : offset;
+    if (at + size > b->size) return false;
+    if (in_use(b->last_frame)) {
+        Pool* pool = nullptr;
+        void* fresh = cycle ? alloc(b->size, 16, pool, true) : nullptr;
+        if (fresh) { // (what the write leaves out is left undefined, as SDL_GPU's cycling leaves it)
+            device().release_later(*b->pool, b->data);
+            b->pool = pool, b->data = fresh;
+        } else {
+            device().finish();
+        }
+        b->last_frame = 0;
+    }
+    if (b->vertices) compact_vertices(data, bytes / 36u, reinterpret_cast<CompactVertex*>(static_cast<u8*>(b->data) + at));
+    else std::memcpy(static_cast<u8*>(b->data) + at, data, size);
+    return true;
+}
+
+void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h) {
+    r2d_->end_scene();
+    Device& d = device();
+    d.begin_scene(&target->surface);
+    SceGxmContext* ctx = d.context();
+    const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
+    sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f); // (clip z in [0, 1], as SDL_GPU's)
+    sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
+    target->last_frame = d.frame();
+}
+
+void Gpu3D::end_scene() { device().end_scene(); }
+
+} // namespace gt3r::render::gxm
+
+#endif
