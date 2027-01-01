@@ -1,0 +1,6 @@
+// 2D: a position already in clip space and a colour, passed on (filled shapes and lines).
+void main(float2 position : POSITION, float4 color : COLOR, out float4 out_position : POSITION, out float4 out_color : COLOR0)
+{
+    out_position = float4(position, 0.5f, 1.0f);
+    out_color = color;
+}

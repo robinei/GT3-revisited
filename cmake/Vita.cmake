@@ -38,6 +38,29 @@ foreach(_fn IN ITEMS printf fprintf sprintf snprintf vprintf vfprintf vsprintf v
 endforeach()
 string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--undefined=__wrap_vsnprintf")
 
+# SDL_Renderer's calls, for every executable: src/platform/vita_sdl_render.cpp draws them with the engine's GXM renderer
+# (render/gxm/renderer2d.h), which owns GXM and the display, and passes calls for other renderers on to SDL. SDL's own
+# objects name some of them, after the engine's archive on the link line: --undefined brings the wrappers out first.
+foreach(_fn IN ITEMS
+    SDL_ConvertEventToRenderCoordinates SDL_CreateRenderer SDL_CreateTexture SDL_CreateTextureWithProperties
+    SDL_DestroyRenderer SDL_DestroyTexture SDL_FlushRenderer SDL_GetCurrentRenderOutputSize SDL_GetRenderClipRect
+    SDL_GetRenderDrawBlendMode SDL_GetRenderDrawColor SDL_GetRenderDrawColorFloat SDL_GetRendererName
+    SDL_GetRendererProperties SDL_GetRenderLogicalPresentation SDL_GetRenderLogicalPresentationRect
+    SDL_GetRenderOutputSize SDL_GetRenderScale SDL_GetRenderTarget SDL_GetRenderViewport SDL_GetRenderVSync
+    SDL_GetRenderWindow SDL_GetTextureAlphaModFloat SDL_GetTextureBlendMode SDL_GetTextureProperties
+    SDL_GetTextureScaleMode SDL_GetTextureSize SDL_RenderClear SDL_RenderClipEnabled
+    SDL_RenderCoordinatesFromWindow SDL_RenderCoordinatesToWindow SDL_RenderDebugText SDL_RenderFillRect
+    SDL_RenderFillRects SDL_RenderGeometry SDL_RenderLine SDL_RenderLines SDL_RenderPresent SDL_RenderReadPixels
+    SDL_RenderRect SDL_RenderTexture SDL_RenderTextureRotated SDL_SetRenderClipRect SDL_SetRenderDrawBlendMode
+    SDL_SetRenderDrawColor SDL_SetRenderDrawColorFloat SDL_SetRenderLogicalPresentation SDL_SetRenderScale
+    SDL_SetRenderTarget SDL_SetRenderTextureAddressMode SDL_SetRenderVSync SDL_SetTextureAlphaMod
+    SDL_SetTextureAlphaModFloat SDL_SetTextureBlendMode SDL_SetTextureColorMod SDL_SetTextureColorModFloat
+    SDL_SetTextureScaleMode SDL_UpdateTexture SDL_UpdateYUVTexture
+    )
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--wrap=${_fn}")
+endforeach()
+string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--undefined=__wrap_SDL_CreateRenderer")
+
 # The system's libraries the engine calls directly (render/gxm: libgxm and the display), after everything else on the
 # link line.
 string(APPEND CMAKE_CXX_STANDARD_LIBRARIES " -lSceGxm_stub -lSceDisplay_stub -lSceSysmem_stub")

@@ -1,0 +1,8 @@
+// 2D: a position already in clip space, texture coordinates and a colour, passed on (the SDL_Renderer calls' vertices).
+void main(float2 position : POSITION, float2 texcoord : TEXCOORD0, float4 color : COLOR,
+          out float4 out_position : POSITION, out float2 out_texcoord : TEXCOORD0, out float4 out_color : COLOR0)
+{
+    out_position = float4(position, 0.5f, 1.0f);
+    out_texcoord = texcoord;
+    out_color = color;
+}
