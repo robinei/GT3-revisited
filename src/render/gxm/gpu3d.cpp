@@ -197,6 +197,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
             const SceGxmVertexStream stream{uint16_t(clipped ? sizeof(ClipVertex) : sizeof(CompactVertex)),
                                             uint16_t(w ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT)};
             vertex_programs_[s][w] = d.vertex_program(id, attrs, n, &stream, 1);
+            if (!vertex_programs_[s][w]) LOG_WARN("gxm 3D: vertex stage %d's program (%u attributes) was not made", s, n);
         }
     }
     // The blur's pair.
@@ -291,6 +292,8 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     p->vertex16 = vertex_programs_[int(st.vertex)][0];
     p->vertex32 = vertex_programs_[int(st.vertex)][1];
     if (!p->fragment || !p->vertex16 || !p->vertex32) {
+        LOG_WARN("gxm 3D: no pipeline for vertex stage %d, fragment stage %d (key %011llx): not drawn", int(st.vertex), int(st.fragment),
+                 static_cast<unsigned long long>(key.pack()));
         delete p;
         return nullptr;
     }
