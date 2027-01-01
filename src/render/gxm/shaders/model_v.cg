@@ -1,0 +1,160 @@
+// The model vertex program: src/render/shaders/model.vert in Cg, built per variant by compile_shaders.py (MODELS):
+// model_vert (none), model_vert_fast (FAST_VERT), model_vert_depth (DEPTH_ONLY). The Vita tier has none of the
+// desktop's CLIPPED (guard-band corners come interpolated from the CPU as ordinary vertices) or SPIN_COPIES.
+//
+// Uniform buffers: VertexUniforms in BUFFER[0], VertexLighting in BUFFER[1] (render/view3d_internal.h, byte for byte;
+// each matrix as its four columns, column-major as the C++ stores it). The position goes out as model.vert's
+// gl_Position, unchanged.
+//
+// Varyings (model_f.cg reads them at the same semantics): TEXCOORD0 v_normal, TEXCOORD1 v_uv, TEXCOORD2 v_color_in,
+// TEXCOORD3 v_world, TEXCOORD4 v_lit_w, TEXCOORD5 v_fog_w. FAST_VERT leaves out TEXCOORD0 and TEXCOORD3. v_fog_w has a
+// third component, the clip w, which the fragment program interpolates to get model.frag's gl_FragCoord.w (1 / w):
+// the perspective-correct interpolation of w is the fragment's own w.
+
+struct VertexUniforms {
+    float4 mvp[4];        // columns
+    float4 model[4];      // columns: object -> world
+    float4 normal_mat[4]; // columns: the inverse-transpose of model (upper 3x3 used)
+    float4 view_z;        // the view matrix's z row: eye-space z = dot(xyz, world) + w
+    float4 fog;           // GT3 fog (z = 1): x distance A, y 1 - minimum visibility b; w > 0: GT3's guard band, its near plane
+    float4 far_clip;      // x > 0: GT3's far plane in eye depth
+    float4 spin_axis;     // (the desktop's SPIN_COPIES only)
+    float4 spin_pivot;
+};
+uniform VertexUniforms vu : BUFFER[0];
+
+// The same math in every variant, so the depth pre-pass and the colour pass cover the same pixels.
+float4 clip_of(float3 p) { return vu.mvp[0] * p.x + vu.mvp[1] * p.y + vu.mvp[2] * p.z + vu.mvp[3]; }
+
+#ifdef DEPTH_ONLY
+// Depth-only, depth-reset, alpha-fill and alpha-zero draws (no_color_f / alpha_fill_f / alpha_zero_f): no varyings.
+void main(float3 a_pos, out float4 o_position : POSITION) { o_position = clip_of(a_pos); }
+#else
+
+// GT3's VU lighting, evaluated per vertex (model.vert's VertexLighting).
+struct VertexLighting {
+    float4 eye_dir;           // w = 1: light per vertex; 2: the road sheen (xyz its viewer); 3 / 4: environment passes
+    float4 light_dir[4];      // xyz towards the light (world), w = 1 enabled
+    float4 light_diffuse[4];
+    float4 light_specular[4];
+    float4 light_ambient;
+    float4 mat_ambient;
+    float4 mat_diffuse;       // w: scale (1, or 255/128)
+    float4 mat_specular;      // w: exponent (0 = no specular term)
+    float4 mat_emission;      // w: colour factor after the clamp
+    float4 env_rows[3];
+    float4 env_c0;
+    float4 env_c1;
+    float4 env_pano;
+    float4 vertex_color;      // x = 1: a_color's RGB are GS bytes (0x80 = 128)
+};
+uniform VertexLighting l : BUFFER[1];
+
+float3 world_of(float3 p) { return (vu.model[0] * p.x + vu.model[1] * p.y + vu.model[2] * p.z + vu.model[3]).xyz; }
+float3 normal_of(float3 n) { return vu.normal_mat[0].xyz * n.x + vu.normal_mat[1].xyz * n.y + vu.normal_mat[2].xyz * n.z; }
+
+// GLSL's mod (x - y floor(x / y)); Cg's fmod truncates.
+float3 glsl_mod(float3 x, float y) { return x - y * floor(x / y); }
+
+// One vertex as GT3's VU program leaves it (model.vert's vertex()).
+void vertex(float3 pos, float3 nrm, float2 uv, float4 a_col, out float4 o_clip, out float3 o_world, out float3 o_normal,
+            out float2 o_uv, out float4 o_color, out float3 o_lit) {
+    o_clip = clip_of(pos);
+#ifdef FAST_VERT
+    bool need_world = vu.fog.z > 0.5 || l.eye_dir.w > 1.5;
+    o_world = need_world ? world_of(pos) : float3(0.0, 0.0, 0.0);
+    o_normal = l.eye_dir.w > 0.5 ? normal_of(nrm) : float3(0.0, 1.0, 0.0);
+#else
+    o_world = world_of(pos);
+    o_normal = normal_of(nrm);
+#endif
+    o_uv = uv;
+    float4 color = l.vertex_color.x > 0.5 ? float4(a_col.rgb * (255.0 / 128.0), a_col.a) : a_col;
+    o_color = color;
+    o_lit = float3(1.0, 1.0, 1.0);
+    if (l.eye_dir.w > 2.5) {
+        // GT3's environment programs (course chunk kinds 2 and 3).
+        float3 n = o_normal;
+        float3 D = o_world - l.eye_dir.xyz;
+        float p = 1.0 / max(length(D), 1e-6);
+        float3 R = D - 2.0 * dot(D, n) * n;
+        if (l.eye_dir.w < 3.5) {
+            float3 e = float3(dot(l.env_rows[0].xyz, R), dot(l.env_rows[1].xyz, R), dot(l.env_rows[2].xyz, R)) * p;
+            float m = max(length(e + float3(0.0, 0.0, 1.0)), 1e-6);
+            o_uv = float2(0.5 + 0.5 * e.x / m, 0.5 - 0.5 * e.y / m);
+        } else {
+            float3 r = R.x * l.env_rows[0].xyz + R.y * l.env_rows[1].xyz + R.z * l.env_rows[2].xyz;
+            float a = r.x - r.z, b = r.x + r.z, u;
+            if (a >= 0.0 && b >= 0.0) u = r.z / r.x;
+            else if (a < 0.0 && b >= 0.0) u = 2.0 - r.x / r.z;
+            else if (a < 0.0) u = 4.0 + r.z / r.x;
+            else u = 6.0 - r.x / r.z;
+            float y = r.y * p;
+            o_uv = float2(l.env_pano.x - u / 8.0, l.env_pano.z - l.env_pano.y * (y * y * y + 2.0 * y));
+        }
+        o_color = color * (l.env_c0 + l.env_c1 * min(dot(D, n) * p, 0.0));
+    } else if (l.eye_dir.w > 1.5) {
+        // The road sheen's VU program (course chunk kind 4): the byte's low 8 bits.
+        float3 n = o_normal;
+        float3 D = o_world - l.eye_dir.xyz;
+        float3 R = D - 2.0 * dot(D, n) * n;
+        float c = max(dot(normalize(l.light_dir[0].xyz), R) / max(length(D), 1e-6), 0.0);
+        float3 byte_ = floor(l.light_specular[0].rgb * l.mat_specular.rgb * (128.0 * l.mat_diffuse.w) * pow(c, l.mat_specular.w));
+        o_lit = glsl_mod(byte_, 256.0) / 128.0 * l.mat_emission.w;
+    } else if (l.eye_dir.w > 0.5) {
+        float3 n = normalize(o_normal);
+        float3 E = normalize(l.eye_dir.xyz);
+        float3 lit_sum = l.mat_emission.rgb + l.light_ambient.rgb * l.mat_ambient.rgb;
+        for (int i = 0; i < 4; ++i) {
+            if (l.light_dir[i].w < 0.5) continue;
+            float3 L = normalize(l.light_dir[i].xyz);
+            lit_sum += l.light_diffuse[i].rgb * l.mat_diffuse.rgb * max(dot(n, L), 0.0);
+            if (l.mat_specular.w > 0.0)
+                lit_sum += l.light_specular[i].rgb * l.mat_specular.rgb * pow(max(dot(n, normalize(L + E)), 0.0), l.mat_specular.w);
+        }
+        o_lit = clamp(lit_sum * l.mat_diffuse.w, 0.0, 255.0 / 128.0) * l.mat_emission.w;
+    }
+}
+
+// 1 - F / 255, from the view depth W like the VU's transform (model.vert's fog_at).
+float fog_at(float3 world) {
+    if (vu.fog.z < 0.5) return 0.0;
+    float W = max(-(dot(vu.view_z.xyz, world) + vu.view_z.w), 1e-4);
+    float b = clamp(255.0 * (1.0 - vu.fog.y), 0.0, 255.0);
+    float F = floor(b + 0.1 + (255.0 - b) * min(W, vu.fog.x) / W);
+    return 1.0 - min(F, 255.0) / 255.0;
+}
+
+// GT3's guard band: beyond |x| = 2 w or |y| = 2 w, nearer than its near plane or farther than its far plane.
+bool outside(float4 c) {
+    return c.w < vu.fog.w || abs(c.x) > 2.0 * c.w || abs(c.y) > 2.0 * c.w || (vu.far_clip.x > 0.0 && c.w > vu.far_clip.x);
+}
+
+void main(float3 a_pos, float3 a_normal, float2 a_uv, float4 a_color,
+          out float4 o_position : POSITION,
+#ifndef FAST_VERT
+          out float3 v_normal : TEXCOORD0,
+          out float3 v_world : TEXCOORD3,
+#endif
+          out float2 v_uv : TEXCOORD1,
+          out float4 v_color_in : TEXCOORD2,
+          out float3 v_lit_w : TEXCOORD4,
+          out float3 v_fog_w : TEXCOORD5) {
+    float4 clip_pos, color;
+    float3 world, normal, lit_sum;
+    float2 uv;
+    vertex(a_pos, a_normal, a_uv, a_color, clip_pos, world, normal, uv, color, lit_sum);
+    o_position = clip_pos;
+#ifndef FAST_VERT
+    v_world = world;
+    v_normal = normal;
+#endif
+    v_uv = uv;
+    // The clipped draw has the triangles with a vertex beyond the guard band (View3D); the other items are cut at the
+    // far plane.
+    float drop = vu.fog.w > 0.0 ? (outside(clip_pos) ? 1.0 : 0.0) : vu.far_clip.x > 0.0 ? clip_pos.w - vu.far_clip.x : 0.0;
+    v_color_in = vu.fog.w > 0.0 ? color * clip_pos.w : color;
+    v_lit_w = lit_sum * clip_pos.w;
+    v_fog_w = float3(fog_at(world) * clip_pos.w, drop, clip_pos.w);
+}
+#endif

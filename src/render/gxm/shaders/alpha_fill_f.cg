@@ -1,0 +1,2 @@
+// Writes alpha 1, the colour masked off by the draw (src/render/shaders/alpha_fill.frag; with model_vert_depth).
+float4 main() : COLOR { return float4(0.0, 0.0, 0.0, 1.0); }

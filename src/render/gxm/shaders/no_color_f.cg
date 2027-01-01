@@ -1,0 +1,2 @@
+// Writes no colour, for the draws that only set the depth (src/render/shaders/no_color.frag; with model_vert_depth).
+void main() {}
