@@ -96,6 +96,13 @@ public:
     bool prepare_write(SDL_GPUTexture* t, bool cycle);
     // Level `level` (of cube face `face`) from `rgba`: its width x height texels, tightly packed.
     void write_level(SDL_GPUTexture* t, unsigned level, unsigned face, const u32* rgba);
+    // A sampled texture: its memory and format chosen by upload.
+    SDL_GPUTexture* create_sampled(unsigned w, unsigned h);
+    // `t`'s texels (width x height RGBA8) in the format they fit (P4, P8, else RGBA8; render/gxm/texture_pack.h), with
+    // mip levels when `mipmaps` and its sides are powers of two: `levels` (1 .. n, the desktop's prepared ones) or made
+    // here. The texture moves to new memory when its size changes, or when a frame in flight draws with it and `cycle`.
+    bool upload(SDL_GPUTexture* t, const u32* rgba, const std::vector<std::vector<u32>>* levels, bool mipmaps, bool cycle,
+                u8 coverage_ref);
     static unsigned level_stride(unsigned w) { return (w + 7u) / 8u * 8u * 4u; }
 
     SDL_GPUBuffer* create_buffer(u32 bytes, bool vertices);

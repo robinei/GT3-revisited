@@ -155,23 +155,30 @@ SDL_GPUBuffer* Uploader::buffer(SDL_GPUBufferUsageFlags usage, const void* data,
 
 SDL_GPUTexture* Uploader::texture_rgba(u32 width, u32 height, const u32* rgba, bool mipmaps, bool compress, bool* compressed,
                                        u8 coverage_ref) {
-    (void)mipmaps, (void)compress, (void)coverage_ref;
+    (void)compress;
     if (compressed) *compressed = false;
-    SDL_GPUTexture* t = gpu3d().create_texture(width, height, 1);
-    if (t) gpu3d().write_level(t, 0, 0, rgba);
+    SDL_GPUTexture* t = gpu3d().create_sampled(width, height);
+    if (t && !gpu3d().upload(t, rgba, nullptr, mipmaps, false, coverage_ref)) gpu3d().release_texture(t), t = nullptr;
     return t;
 }
 
 SDL_GPUTexture* Uploader::texture_prepared(const PreparedTexture& p, const u32* rgba, bool* compressed) {
-    return texture_rgba(p.width, p.height, rgba, !p.texels.empty(), false, compressed, p.coverage_ref);
+    if (compressed) *compressed = false;
+    SDL_GPUTexture* t = gpu3d().create_sampled(p.width, p.height);
+    const bool levels = !p.compressed && !p.texels.empty();
+    if (t && !gpu3d().upload(t, rgba, levels ? &p.texels : nullptr, true, false, p.coverage_ref)) gpu3d().release_texture(t), t = nullptr;
+    return t;
 }
 
 void Uploader::update_rgba(SDL_GPUTexture* texture, u32 width, u32 height, const u32* rgba, bool mipmaps, bool cycle,
                            u8 coverage_ref) {
-    (void)mipmaps, (void)coverage_ref;
     if (!texture || texture->width != width || texture->height != height) return;
-    gpu3d().prepare_write(texture, cycle);
-    gpu3d().write_level(texture, 0, 0, rgba);
+    if (texture->surface.target || texture->cube) {
+        gpu3d().prepare_write(texture, cycle);
+        gpu3d().write_level(texture, 0, 0, rgba);
+    } else {
+        gpu3d().upload(texture, rgba, nullptr, mipmaps, cycle, coverage_ref);
+    }
 }
 
 SDL_Texture* wrap_texture(SDL_Renderer* renderer, SDL_GPUTexture* texture, int w, int h, SDL_TextureAccess) {

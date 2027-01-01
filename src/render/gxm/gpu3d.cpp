@@ -2,7 +2,9 @@
 #include "render/gxm/gpu3d.h"
 
 #include "base/log.h"
+#include "render/gpu_context.h"
 #include "render/gxm/renderer2d.h"
+#include "render/gxm/texture_pack.h"
 #include "render/gxm/shaders/generated/alpha_fill_f_gxp.h"
 #include "render/gxm/shaders/generated/alpha_zero_f_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_env_gxp.h"
@@ -351,6 +353,70 @@ void Gpu3D::write_level(SDL_GPUTexture* t, unsigned level, unsigned face, const 
     auto* dst = static_cast<u8*>(t->data) + at;
     const unsigned stride = level_stride(lw);
     for (unsigned y = 0; y < lh; ++y) std::memcpy(dst + size_t(y) * stride, rgba + size_t(y) * lw, size_t(lw) * 4);
+}
+
+SDL_GPUTexture* Gpu3D::create_sampled(unsigned w, unsigned h) {
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) return nullptr;
+    auto* t = new SDL_GPUTexture;
+    t->width = w, t->height = h;
+    return t;
+}
+
+bool Gpu3D::upload(SDL_GPUTexture* t, const u32* rgba, const std::vector<std::vector<u32>>* levels, bool mipmaps, bool cycle,
+                   u8 coverage_ref) {
+    if (!t || !rgba || t->surface.target || t->cube) return false;
+    const u32 w = t->width, h = t->height;
+    // The levels: the prepared ones when they are the whole chain, else made as the desktop makes them.
+    const bool mips = mipmaps && power_of_two(w) && power_of_two(h) && (w > 1 || h > 1);
+    std::vector<std::vector<u32>> made;
+    if (mips && (!levels || levels->size() + 1 != mip_levels(w, h))) {
+        made = prepare_texture(BlockFormat::None, w, h, rgba, {}, false, coverage_ref).texels;
+        levels = &made;
+    }
+    const unsigned count = mips ? unsigned(levels->size()) + 1 : 1;
+    static Palette palette; // (the render thread's)
+    const size_t n = size_t(w) * h;
+    const unsigned bits = palette.build(rgba, n, 16) ? 4 : palette.build(rgba, n, 256) ? 8 : 32;
+    const TextureLayout layout = texture_layout(w, h, bits, count);
+    const size_t palette_at = (layout.bytes + 63) & ~size_t(63);
+    const size_t bytes = bits == 32 ? layout.bytes : palette_at + (bits == 4 ? 16u : 256u) * 4u;
+
+    static std::vector<u8> scratch; // (packed in cached memory, then copied once: GPU memory is uncached)
+    scratch.assign(bytes, 0);
+    for (unsigned k = 0; k < layout.levels; ++k) {
+        const u32 lw = std::max(w >> k, 1u), lh = std::max(h >> k, 1u);
+        pack_level(layout, k == 0 ? rgba : (*levels)[k - 1].data(), lw, lh, bits == 32 ? nullptr : &palette, scratch.data() + layout.offsets[k]);
+    }
+    if (bits != 32) std::memcpy(scratch.data() + palette_at, palette.colors(), size_t(palette.size()) * 4);
+
+    // The memory: this texture's own again when it is the size and no frame in flight reads it (or it waits for them).
+    if (t->data && (t->bytes != bytes || (in_use(t->last_frame) && cycle))) {
+        device().release_later(*t->pool, t->data);
+        t->data = nullptr, t->pool = nullptr;
+    } else if (t->data && in_use(t->last_frame)) {
+        device().finish();
+    }
+    if (!t->data) {
+        t->data = alloc(bytes, 256, t->pool, true);
+        if (!t->data) {
+            LOG_WARN("gxm 3D: no memory for a %ux%u texture (%zu KB)", w, h, bytes / 1024);
+            return false;
+        }
+        t->bytes = bytes;
+    }
+    std::memcpy(t->data, scratch.data(), bytes);
+    t->last_frame = 0;
+    t->format = bits == 4 ? SCE_GXM_TEXTURE_FORMAT_P4_ABGR : bits == 8 ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+    t->levels = layout.levels;
+    t->stride = layout.stride * bits / 8;
+    const int r = layout.swizzled ? sceGxmTextureInitSwizzled(&t->gxm, t->data, t->format, w, h, layout.levels - 1)
+                                  : sceGxmTextureInitLinear(&t->gxm, t->data, t->format, w, h, 0);
+    if (r < 0) {
+        LOG_WARN("gxm 3D: sceGxmTextureInit %ux%u (%u bits): %#x", w, h, bits, unsigned(r));
+        return false;
+    }
+    if (bits != 32) sceGxmTextureSetPalette(&t->gxm, static_cast<u8*>(t->data) + palette_at);
+    return true;
 }
 
 SDL_GPUBuffer* Gpu3D::create_buffer(u32 bytes, bool vertices) {
