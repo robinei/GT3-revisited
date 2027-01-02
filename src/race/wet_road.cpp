@@ -355,6 +355,9 @@ void WetRoad::add_frame_items(std::vector<render::DrawItem>& items, const render
     comp.wheel_steps = {float(p_.width), float(p_.height), 0, 0};
     comp.no_fog = true;
     comp.dest_alpha_blend = p_.mode == 0x54 ? 1 : 2;
+    // (The quad's colour and shift as frame_quads made them: for the PS Vita's pass over the mask alone.)
+    for (int k = 0; k < 3; ++k) comp.wet_color[k] = float(std::lround(std::clamp(p_.tint[size_t(k)] * p_.gain, 0.0f, 1.0f) * 255.0f)) / 255.0f;
+    comp.wet_uv[2] = -0.5f / float(p_.width), comp.wet_uv[3] = -0.5f / float(p_.height);
     if (mask_) comp.wet_stencil = 3;
     items.push_back(comp);
 }
