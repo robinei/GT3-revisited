@@ -84,7 +84,7 @@ public:
     };
     struct MainTimes {
         RunTimes run[2];
-        uint64_t overlay_us = 0, finish_us = 0;
+        uint64_t overlay_ready_us = 0, overlay_us = 0, finish_us = 0; // (the overlay made ready before the lists are run, drawn after)
         uint32_t finishes = 0;
         SplitTimes split;
     } main_times; // (main thread)

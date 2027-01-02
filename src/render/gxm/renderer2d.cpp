@@ -567,6 +567,16 @@ void Renderer2D::emit_triangles(const State& s, const Point* points, unsigned po
 
 // Sutherland-Hodgman against the clip's four edges, every attribute interpolated: exact for 2D's affine mapping.
 void Renderer2D::emit_clipped_triangle(const Point& a, const Point& b, const Point& c, const SDL_FRect& clip) {
+    const unsigned count = clip_triangle(a, b, c, clip);
+    if (count < 3) return;
+    uint16_t fan[15];
+    unsigned n = 0;
+    for (unsigned i = 1; i + 1 < count && n + 3 <= 15; ++i) fan[n++] = 0, fan[n++] = uint16_t(i), fan[n++] = uint16_t(i + 1);
+    append(clip_in_.data(), count, fan, n);
+}
+
+// The triangle's part inside `clip` as a convex polygon in clip_in_ (seven corners at most); its corners' count.
+unsigned Renderer2D::clip_triangle(const Point& a, const Point& b, const Point& c, const SDL_FRect& clip) {
     clip_in_.assign({a, b, c});
     const auto lerp = [](const Point& p, const Point& q, float t) {
         return Point{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.u + (q.u - p.u) * t, p.v + (q.v - p.v) * t,
@@ -592,11 +602,7 @@ void Renderer2D::emit_clipped_triangle(const Point& a, const Point& b, const Poi
         }
         clip_in_.swap(clip_out_);
     }
-    if (clip_in_.size() < 3) return;
-    uint16_t fan[15];
-    unsigned n = 0;
-    for (unsigned i = 1; i + 1 < clip_in_.size() && n + 3 <= 15; ++i) fan[n++] = 0, fan[n++] = uint16_t(i), fan[n++] = uint16_t(i + 1);
-    append(clip_in_.data(), unsigned(std::min<size_t>(clip_in_.size(), 7)), fan, n);
+    return unsigned(std::min<size_t>(clip_in_.size(), 7));
 }
 
 void Renderer2D::emit_quad(const State& s, const Point quad[4]) { // corners: top left, top right, bottom left, bottom right
@@ -790,6 +796,135 @@ void Renderer2D::geometry(Texture2D* t, const SDL_Vertex* vertices, int vertex_c
                             point(vertices[indices ? indices[i + 2] : i + 2])};
         emit_triangles(s, p, 3, tri, 3);
     }
+}
+
+// geometry()'s draw made ready ahead (renderer2d.h): the same state, the same vertices (the view's and append's arithmetic
+// in the same order), the triangles in the same order, those across the clip cut by the same steps.
+bool Renderer2D::make_ready(Ready& out, Texture2D* t, SDL_BlendMode blend, unsigned passes, const ReadySource& src) {
+    out = {};
+    if (src.count < 3 || src.index_count < 3 || !passes) return true;
+    if (src.count > 65535 || whole_) return false;
+    begin_frame(); // (the frame's memory is taken below)
+    const int tw = target_ ? target_->pub.w : int(device_.options().width), th = target_ ? target_->pub.h : int(device_.options().height);
+    const SDL_Rect sc = view().pixel_scissor();
+    if (sc.w <= 0 || sc.h <= 0) return true;
+    const SDL_FRect clip{float(sc.x), float(sc.y), float(sc.w), float(sc.h)};
+    // The clip's edges cut at here: all, or (ready_gpu_clips) those inside the target, the GPU clipping at the target's own.
+    const bool all = !ready_gpu_clips;
+    const bool in_left = all || sc.x > 0, in_top = all || sc.y > 0, in_right = all || sc.x + sc.w < tw, in_bottom = all || sc.y + sc.h < th;
+    const bool inner = in_left || in_top || in_right || in_bottom;
+    const float x0 = clip.x, y0 = clip.y, x1 = clip.x + clip.w, y1 = clip.y + clip.h;
+    const RenderView& vw = view();
+    const auto at = [&](const float* first, unsigned i) { return reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(first) + src.stride * i); };
+    // The vertices in target pixels, and each against those edges; SDL's address modes as geometry() finds them.
+    const bool auto_u = t && address_u == SDL_TEXTURE_ADDRESS_AUTO, auto_v = t && address_v == SDL_TEXTURE_ADDRESS_AUTO;
+    bool out_u = false, out_v = false;
+    ready_xy_.resize(size_t(src.count) * 2);
+    if (inner) ready_code_.resize(src.count);
+    for (unsigned i = 0; i < src.count; ++i) {
+        const float* p = at(src.xy, i);
+        const float x = vw.to_pixel_x(p[0]), y = vw.to_pixel_y(p[1]);
+        ready_xy_[2 * i] = x, ready_xy_[2 * i + 1] = y;
+        if (inner)
+            ready_code_[i] = uint8_t((in_left && x < x0 ? 1 : 0) | (in_top && y < y0 ? 2 : 0) | (in_right && x > x1 ? 4 : 0) |
+                                     (in_bottom && y > y1 ? 8 : 0));
+        if (auto_u || auto_v) {
+            const float* uv = at(src.uv, i);
+            out_u |= uv[0] < 0 || uv[0] > 1;
+            out_v |= uv[1] < 0 || uv[1] > 1;
+        }
+    }
+    const unsigned triangles = src.index_count / 3;
+    const auto index = [&](unsigned i) { return src.indices[i] - src.index_base; };
+    // Each triangle against those edges: beyond one of them (not drawn), across one (cut below), or neither.
+    enum : uint8_t { kOut, kIn, kAcross };
+    unsigned in = triangles, across = 0;
+    if (inner) {
+        triangle_where_.resize(triangles);
+        in = 0;
+        for (unsigned k = 0; k < triangles; ++k) {
+            const uint32_t a = index(3 * k), b = index(3 * k + 1), c = index(3 * k + 2);
+            if (a >= src.count || b >= src.count || c >= src.count) return false;
+            const uint8_t ca = ready_code_[a], cb = ready_code_[b], cc = ready_code_[c];
+            const uint8_t w = (ca & cb & cc) ? kOut : (ca | cb | cc) ? kAcross : kIn;
+            triangle_where_[k] = w;
+            in += w == kIn, across += w == kAcross;
+        }
+        if (in + across == 0) return true;
+    } else {
+        for (unsigned i = 0; i < 3 * triangles; ++i)
+            if (index(i) >= src.count) return false;
+    }
+    const unsigned vertex_count = src.count + 7 * across, index_count = 3 * in + 15 * across;
+    if (vertex_count > 65535) return false;
+    if (t) clear_blank(t);
+    auto* const v = static_cast<Vertex*>(device_.frame_alloc(sizeof(Vertex) * vertex_count, 16));
+    auto* const idx = v ? static_cast<uint16_t*>(device_.frame_alloc(sizeof(uint16_t) * index_count, 16)) : nullptr;
+    if (!idx) return false;
+    const float sx = 2.0f / float(tw), sy = 2.0f / float(th);
+    const float us = t ? t->u_scale : 1.0f;
+    const auto vertex = [&](const Point& p) {
+        return Vertex{p.x * sx - 1.0f, 1.0f - p.y * sy, p.u * us, p.v,
+                      uint32_t(to_u8(p.r)) | uint32_t(to_u8(p.g)) << 8 | uint32_t(to_u8(p.b)) << 16 | uint32_t(to_u8(p.a)) << 24};
+    };
+    const auto point = [&](unsigned i) {
+        const float* uv = at(src.uv, i);
+        const float* c = at(src.rgba, i);
+        return Point{ready_xy_[2 * i], ready_xy_[2 * i + 1], uv[0], uv[1], c[0], c[1], c[2], c[3]};
+    };
+    for (unsigned i = 0; i < src.count; ++i) v[i] = vertex(point(i));
+    unsigned vn = src.count, ni = 0;
+    if (!inner) {
+        for (unsigned i = 0; i < 3 * triangles; ++i) idx[i] = uint16_t(index(i));
+        ni = 3 * triangles;
+    } else {
+        for (unsigned k = 0; k < triangles; ++k) {
+            const uint8_t w = triangle_where_[k];
+            if (w == kIn) {
+                for (unsigned j = 0; j < 3; ++j) idx[ni++] = uint16_t(index(3 * k + j));
+            } else if (w == kAcross) {
+                const unsigned count = clip_triangle(point(index(3 * k)), point(index(3 * k + 1)), point(index(3 * k + 2)), clip);
+                if (count < 3) continue;
+                for (unsigned j = 0; j < count; ++j) v[vn + j] = vertex(clip_in_[j]);
+                for (unsigned j = 1; j + 1 < count; ++j) idx[ni++] = uint16_t(vn), idx[ni++] = uint16_t(vn + j), idx[ni++] = uint16_t(vn + j + 1);
+                vn += count;
+            }
+        }
+    }
+    if (!ni) return true;
+    out.vertices = v, out.indices = idx, out.vertex_count = vn, out.index_count = ni;
+    out.blend = blend, out.passes = passes;
+    if (t) {
+        out.texture = t;
+        bool wrap_u = address_u == SDL_TEXTURE_ADDRESS_WRAP, wrap_v = address_v == SDL_TEXTURE_ADDRESS_WRAP;
+        if (auto_u) wrap_u = out_u;
+        if (auto_v) wrap_v = out_v;
+        out.wrap_u = wrap_u && pot(t->pub.w), out.wrap_v = wrap_v && pot(t->pub.h);
+    }
+    return true;
+}
+
+void Renderer2D::draw_ready(const Ready& r) {
+    if (!r.vertices || !r.indices || !r.index_count) return;
+    device_.run_recorded(); // (as begin_draw)
+    ensure_scene();
+    flush(); // (what is batched goes under it)
+    State s;
+    if (r.texture) {
+        s = texture_state(r.texture, r.wrap_u, r.wrap_v, r.blend);
+        r.texture->last_frame = device_.frame();
+    } else {
+        s.kind = kFill;
+        s.blend = r.blend;
+    }
+    if (!state_set_ || !(bound_ == s)) bind(s), bound_ = s;
+    SceGxmContext* ctx = device_.context();
+    sceGxmSetVertexStream(ctx, 0, r.vertices);
+    for (unsigned p = 0; p < r.passes; ++p) {
+        sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, r.indices, r.index_count);
+        ++device_.timing().draws_2d;
+    }
+    device_.timing().vertices_2d += r.vertex_count;
 }
 
 SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {

@@ -910,9 +910,9 @@ void Gpu3D::log_counts(uint64_t frames) {
         const Recorder::RunTimes& v = m.run[1];
         LOG_INFO("GPU threads: the main thread's ms a frame running the lists: %.1f scenes into targets: begin %.2f, clear %.2f, waiting "
                  "%.2f, run %.2f, end %.2f; the view on the display, %.1f lists: begin %.2f, clear %.2f, waiting %.2f, run %.2f, end %.2f; "
-                 "the overlay's 2D %.2f; the view's finish %.2f in all (%.1f a frame)%s",
+                 "the overlay's 2D made ready before them %.2f, drawn %.2f; the view's finish %.2f in all (%.1f a frame)%s",
                  double(o.scenes) / n, ms(o.begin_us), ms(o.clear_us), ms(o.wait_us), ms(o.execute_us), ms(o.end_us), double(v.lists) / n,
-                 ms(v.begin_us), ms(v.clear_us), ms(v.wait_us), ms(v.execute_us), ms(v.end_us), ms(m.overlay_us), ms(m.finish_us),
+                 ms(v.begin_us), ms(v.clear_us), ms(v.wait_us), ms(v.execute_us), ms(v.end_us), ms(m.overlay_ready_us), ms(m.overlay_us), ms(m.finish_us),
                  double(m.finishes) / n, device().serial() ? " (GT3R_GXM_SERIAL: a scene's end waits for the GPU)" : "");
         if (const Recorder::SplitTimes& sp = m.split; sp.frames) {
             // The view's scene in several lists (GT3R_GXM_SPLIT): each part's draw units, its recording time and how

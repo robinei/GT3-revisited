@@ -70,4 +70,16 @@ struct ScreenBatch {
 // Draws `b` with the 2D renderer into `b.rect` (each draw's blend; textures' SDL side).
 void submit_2d(SDL_Renderer* r, const ScreenBatch& b);
 
+#if defined(__vita__)
+// The PS Vita: submit_2d in two steps, the work first and the draws when their turn comes (View3D::finish: while the
+// view's scene is still being recorded on other cores, then over it). prepare_2d writes `b`'s vertices as the GPU reads
+// them, once, into the frame's memory (gxm::Renderer2D::make_ready: the same vertices, state, order and cuts at the clip
+// as submit_2d's: the same pixels); submit_prepared_2d draws what the last prepare_2d made, which `b` may then have
+// changed under. False when `b` cannot be made ready (another renderer's, no frame memory): submit_2d draws it. The
+// renderer's target and view are the same for both. GT3R_GXM_OVERLAY_READY through args.txt's --env, to compare: 0 never
+// ready (submit_2d), 2 the GPU clips at the screen's edges (less work here; cut triangles' colours differ in rounding).
+bool prepare_2d(SDL_Renderer* r, const ScreenBatch& b);
+void submit_prepared_2d(SDL_Renderer* r);
+#endif
+
 } // namespace gt3r::render

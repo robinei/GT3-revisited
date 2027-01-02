@@ -441,12 +441,24 @@ void View3D::finish() {
     later_ = false;
     gxm::Recorder::MainTimes& times = gxm::recorder().main_times;
     const uint64_t t0 = now_us();
-    gpu3d().device().run_recorded();
+    // The overlay's vertices made ready first (prepare_2d), while the view's lists are still being recorded: the wait for
+    // them below is the shorter for it, and the overlay's draws after them are a few calls.
+    const bool overlay = later_overlay_ && !later_overlay_->empty();
+    const bool ready = overlay && prepare_2d(later_renderer_, *later_overlay_);
     const uint64_t t1 = now_us();
-    if (later_overlay_ && !later_overlay_->empty()) submit_2d(later_renderer_, *later_overlay_);
-    later_overlay_ = nullptr, later_renderer_ = nullptr;
+    gpu3d().device().run_recorded();
     const uint64_t t2 = now_us();
-    times.overlay_us += t2 - t1, times.finish_us += t2 - t0, ++times.finishes;
+    if (ready) submit_prepared_2d(later_renderer_);
+    else if (overlay) submit_2d(later_renderer_, *later_overlay_);
+    later_overlay_ = nullptr, later_renderer_ = nullptr;
+    const uint64_t t3 = now_us();
+    times.overlay_ready_us += t1 - t0, times.overlay_us += t3 - t2, times.finish_us += t3 - t0, ++times.finishes;
+}
+
+// The screen overlay drawn here and now with the 2D renderer (no scene recorded behind).
+static void overlay_2d(SDL_Renderer* renderer, const ScreenBatch& b) {
+    if (prepare_2d(renderer, b)) submit_prepared_2d(renderer);
+    else submit_2d(renderer, b);
 }
 
 // The scene into `target` (w x h of it): cleared to opt.clear, the early items, then the late ones. (Depth and stencil
@@ -533,7 +545,7 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
         on_display_ = true;
         composed_ = {};
         if (later_) later_overlay_ = opt.overlay, later_renderer_ = renderer; // (finish)
-        else if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
+        else if (opt.overlay && !opt.overlay->empty()) overlay_2d(renderer, *opt.overlay);
         return;
     }
     if (!ensure_target(renderer, pw, ph)) return;
@@ -551,7 +563,7 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     // The screen overlay (the glare, lamp glows, a mod course's weather) laid over the composited view with the 2D
     // renderer, under the HUD: the desktop draws it into the scene, under the post grade (none here).
     if (later_) later_overlay_ = opt.overlay, later_renderer_ = renderer; // (finish)
-    else if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
+    else if (opt.overlay && !opt.overlay->empty()) overlay_2d(renderer, *opt.overlay);
 }
 
 bool View3D::draw_to(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,

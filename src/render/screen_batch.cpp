@@ -4,7 +4,59 @@
 
 #include <algorithm>
 
+#if defined(__vita__)
+#include "render/gxm/renderer2d.h"
+
+#include <cstdlib>
+#endif
+
 namespace gt3r::render {
+
+#if defined(__vita__)
+namespace {
+std::vector<gxm::Renderer2D::Ready> g_prepared; // (the main thread's: prepare_2d to submit_prepared_2d)
+}
+
+bool prepare_2d(SDL_Renderer* r, const ScreenBatch& b) {
+    g_prepared.clear();
+    static const int mode = [] {
+        const char* e = std::getenv("GT3R_GXM_OVERLAY_READY");
+        const int v = e && *e >= '0' && *e <= '2' ? *e - '0' : 1;
+        if (v == 0) LOG_INFO("gxm: the screen overlay through SDL_RenderGeometry (GT3R_GXM_OVERLAY_READY=0)");
+        if (v == 2) LOG_INFO("gxm: the screen overlay clipped by the GPU at the screen's edges (GT3R_GXM_OVERLAY_READY=2)");
+        return v;
+    }();
+    gxm::Renderer2D* const r2 = mode ? gxm::renderer2d_of(r) : nullptr;
+    if (!r2) return false;
+    r2->ready_gpu_clips = mode == 2;
+    for (const ScreenBatch::Draw& d : b.draws) {
+        // (The draws submit_2d makes: its vertices from the least to the greatest index used.)
+        const u32 end = std::min<u32>(d.first + d.count, u32(b.idx.size()));
+        if (d.first >= end || d.passes <= 0) continue;
+        u32 lo = b.idx[d.first], hi = lo;
+        for (u32 i = d.first; i < end; ++i) lo = std::min(lo, b.idx[i]), hi = std::max(hi, b.idx[i]);
+        if (hi >= b.verts.size() || hi - lo < 2) continue;
+        SDL_Texture* const t = d.texture ? d.texture->sdl() : nullptr;
+        if (t && !r2->owns(t)) return g_prepared.clear(), false;
+        const ScreenBatch::Vertex& first = b.verts[lo];
+        gxm::Renderer2D::ReadySource src;
+        src.xy = &first.x, src.uv = &first.u, src.rgba = first.rgba;
+        src.stride = sizeof(ScreenBatch::Vertex), src.count = hi - lo + 1;
+        src.indices = b.idx.data() + d.first, src.index_count = (end - d.first) / 3 * 3, src.index_base = lo;
+        gxm::Renderer2D::Ready ready;
+        const SDL_BlendMode mode = d.blend == BlendMode::Alpha ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_ADD;
+        if (!r2->make_ready(ready, t ? gxm::Renderer2D::cast(t) : nullptr, mode, unsigned(d.passes), src)) return g_prepared.clear(), false;
+        if (ready.index_count) g_prepared.push_back(ready);
+    }
+    return true;
+}
+
+void submit_prepared_2d(SDL_Renderer* r) {
+    if (gxm::Renderer2D* const r2 = gxm::renderer2d_of(r))
+        for (const gxm::Renderer2D::Ready& d : g_prepared) r2->draw_ready(d);
+    g_prepared.clear();
+}
+#endif
 
 bool SpriteTexture::create(SDL_Renderer* r, GpuContext* gpu, int w, int h, const u32* rgba) {
     release();

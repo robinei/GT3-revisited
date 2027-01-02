@@ -98,6 +98,45 @@ public:
     void lines(const SDL_FPoint* points, int count);
     void texture(Texture2D* t, const SDL_FRect* src, const SDL_FRect* dst, double angle, const SDL_FPoint* center, SDL_FlipMode flip);
     void geometry(Texture2D* t, const SDL_Vertex* vertices, int vertex_count, const int* indices, int index_count);
+
+    // One vertex, as both 2D vertex programs read it: clip-space position, texture coordinates, RGBA8 colour.
+    struct Vertex {
+        float x, y, u, v;
+        uint32_t rgba;
+    };
+    // Triangles made ready ahead of their draw (a view's screen overlay, while the view's scene is still being recorded on
+    // other cores: render/screen_batch.h's prepare_2d): what geometry() draws, as the GPU reads it, in the frame's ring.
+    // The vertices are written once, straight from the caller's (no SDL_Vertex, no copy for the clip); the triangles across
+    // an edge of the view's clip are cut here as geometry() cuts them, and those beyond one left out: the same pixels.
+    // ready_gpu_clips: only at the clip's edges that lie inside the target; at the target's own the GPU clips (a cut
+    // triangle's colours then differ by their rounding). Made and drawn in one frame, with the target and its view
+    // unchanged in between.
+    bool ready_gpu_clips = false;
+    struct Ready {
+        Vertex* vertices = nullptr;
+        uint16_t* indices = nullptr;
+        unsigned vertex_count = 0, index_count = 0;
+        Texture2D* texture = nullptr; // null: untextured
+        SDL_BlendMode blend = SDL_BLENDMODE_NONE;
+        bool wrap_u = false, wrap_v = false;
+        unsigned passes = 1; // drawn this many times
+    };
+    // The caller's vertices: `count` of them `stride` bytes apart, each a position in the render's units, texture
+    // coordinates and a colour (r g b a); `indices` less `index_base` are into them, three a triangle.
+    struct ReadySource {
+        const float* xy = nullptr;
+        const float* uv = nullptr;
+        const float* rgba = nullptr;
+        size_t stride = 0;
+        unsigned count = 0;
+        const uint32_t* indices = nullptr;
+        unsigned index_count = 0;
+        uint32_t index_base = 0;
+    };
+    // False when it cannot be made ready (more vertices than 16-bit indices reach, no frame memory): geometry() draws it.
+    // True with nothing in `out` when nothing of it would be drawn.
+    bool make_ready(Ready& out, Texture2D* t, SDL_BlendMode blend, unsigned passes, const ReadySource& src);
+    void draw_ready(const Ready& r);
     SDL_Surface* read_pixels(const SDL_Rect* rect);
     void flush();
     void present();
@@ -106,11 +145,6 @@ public:
     void end_3d();
 
 private:
-    // One vertex, as both 2D vertex programs read it: clip-space position, texture coordinates, RGBA8 colour.
-    struct Vertex {
-        float x, y, u, v;
-        uint32_t rgba;
-    };
     // A vertex before the view and clip: target pixels, texture coordinates, colour.
     struct Point {
         float x, y, u, v, r, g, b, a;
@@ -157,6 +191,8 @@ private:
     std::vector<Point> clip_in_, clip_out_, geometry_points_, piece_points_;
     std::vector<uint16_t> geometry_indices_, piece_indices_;
     std::vector<uint8_t> triangle_where_; // (emit_triangles: each triangle against the clip)
+    std::vector<float> ready_xy_;         // (make_ready: the vertices in target pixels)
+    std::vector<uint8_t> ready_code_;     // (make_ready: each vertex against the clip's edges inside the target)
     unsigned max_scenes_ = 0;
 
     SceGxmFragmentProgram* fragment_program(Kind kind, SDL_BlendMode blend);
@@ -167,6 +203,7 @@ private:
     void emit_triangles(const State& s, const Point* points, unsigned point_count, const uint16_t* indices, unsigned index_count);
     void emit_quad(const State& s, const Point quad[4]);
     void emit_clipped_triangle(const Point& a, const Point& b, const Point& c, const SDL_FRect& clip);
+    unsigned clip_triangle(const Point& a, const Point& b, const Point& c, const SDL_FRect& clip); // (into clip_in_)
     void append(const Point* points, unsigned count, const uint16_t* indices, unsigned index_count);
     bool storage(Texture2D* t, bool keep_contents);
     static void clear_blank(Texture2D* t);
