@@ -13,9 +13,11 @@ using render::Vec3;
 namespace {
 
 // A triangle's box and centre, for the build.
+// (A reference's centre is worked out where it is read: a third more of them, 6 MiB, stood beside a course's triangles.)
 struct Ref {
-    float lo[3], hi[3], c[3];
+    float lo[3], hi[3];
     u32 tri;
+    float c(int k) const { return 0.5f * (lo[k] + hi[k]); }
 };
 
 constexpr u32 kLeafTris = 4;
@@ -158,11 +160,14 @@ void Occluder::add(const std::vector<scene::Mesh>& meshes, int lod, const std::v
 }
 
 void Occluder::add(const render::GpuModel& model, int lod, const std::vector<scene::Texture>* textures) {
-    const render::GpuModel::Geometry* g = model.geometry();
-    if (!g) return;
-    const std::vector<render::GpuModel::MeshInfo>& meshes = model.meshes();
+    const Source source{&model, lod, textures};
+    add(std::span<const Source>(&source, 1));
+}
+
+void Occluder::add(std::span<const Source> sources) {
     // A mesh's vertices and indices: up to the next mesh's.
-    const auto spans = [&](size_t mi, size_t& v0, size_t& vn, size_t& i0, size_t& in) {
+    const auto spans = [](const render::GpuModel::Geometry* g, const std::vector<render::GpuModel::MeshInfo>& meshes, size_t mi, size_t& v0,
+                          size_t& vn, size_t& i0, size_t& in) {
         v0 = size_t(meshes[mi].vertex_offset), i0 = meshes[mi].index_offset;
         const size_t v1 = mi + 1 < meshes.size() ? size_t(meshes[mi + 1].vertex_offset) : g->vertices.size();
         const size_t i1 = mi + 1 < meshes.size() ? meshes[mi + 1].index_offset : g->indices.size();
@@ -170,23 +175,44 @@ void Occluder::add(const render::GpuModel& model, int lod, const std::vector<sce
         vn = ok ? v1 - v0 : 0, in = ok ? i1 - i0 : 0;
     };
     size_t tris = 0, cuts = 0, v0, vn, i0, in;
-    for (size_t mi = 0; mi < meshes.size(); ++mi)
-        if (meshes[mi].lod == lod) spans(mi, v0, vn, i0, in), count(meshes[mi].primitives, in, textures != nullptr, tris, cuts);
-    tris_.reserve(tris_.size() + tris), cuts_.reserve(cuts_.size() + cuts);
-    // (The textures are the caller's for this call alone: no alpha map is looked up by texels that are gone, before or
-    // after, whose address another model's may have by then.)
-    map_of_.clear();
-    for (size_t mi = 0; mi < meshes.size(); ++mi) {
-        if (meshes[mi].lod != lod) continue;
-        spans(mi, v0, vn, i0, in);
-        add_mesh(meshes[mi].transform.m, g->vertices.data() + v0, vn, g->indices.data() + i0, in, meshes[mi].primitives, textures);
+    for (const Source& s : sources) {
+        const render::GpuModel::Geometry* g = s.model ? s.model->geometry() : nullptr;
+        if (!g) continue;
+        const std::vector<render::GpuModel::MeshInfo>& meshes = s.model->meshes();
+        for (size_t mi = 0; mi < meshes.size(); ++mi)
+            if (meshes[mi].lod == s.lod) spans(g, meshes, mi, v0, vn, i0, in), count(meshes[mi].primitives, in, s.textures != nullptr, tris, cuts);
     }
-    map_of_.clear();
+    tris_.reserve(tris_.size() + tris), cuts_.reserve(cuts_.size() + cuts);
+    for (const Source& s : sources) {
+        const render::GpuModel::Geometry* g = s.model ? s.model->geometry() : nullptr;
+        if (!g) continue;
+        const std::vector<render::GpuModel::MeshInfo>& meshes = s.model->meshes();
+        // (The textures are the caller's for this model alone: no alpha map is looked up by texels that are gone, before or
+        // after, whose address another model's may have by then.)
+        map_of_.clear();
+        for (size_t mi = 0; mi < meshes.size(); ++mi) {
+            if (meshes[mi].lod != s.lod) continue;
+            spans(g, meshes, mi, v0, vn, i0, in);
+            add_mesh(meshes[mi].transform.m, g->vertices.data() + v0, vn, g->indices.data() + i0, in, meshes[mi].primitives, s.textures);
+        }
+        map_of_.clear();
+    }
 }
 
 // A binned surface-area split per node (16 bins on the axis where the centres spread most),
 // down to leaves of up to four triangles.
 void Occluder::build() {
+    // Out of memory part way (a course's tree, tens of MiB at once on the PS Vita): no tree rather than half of one, whose
+    // unmade nodes a ray would walk.
+    try {
+        build_tree();
+    } catch (...) {
+        std::vector<Node>().swap(nodes_);
+        throw;
+    }
+}
+
+void Occluder::build_tree() {
     nodes_.clear();
     if (tris_.empty()) return;
     std::vector<Ref> refs(tris_.size());
@@ -199,10 +225,11 @@ void Occluder::build() {
         for (int k = 0; k < 3; ++k) {
             const float v0 = p[0][k], v1 = p[1][k], v2 = p[2][k];
             r.lo[k] = std::min({v0, v1, v2}), r.hi[k] = std::max({v0, v1, v2});
-            r.c[k] = 0.5f * (r.lo[k] + r.hi[k]);
         }
     }
-    nodes_.reserve(2 * refs.size() / kLeafTris + 1);
+    // Room for the nodes a tree takes: some two thirds as many as the triangles, with the leaves a few each (half as many
+    // grew to twice that on Grand Canyon, 24 MiB at once).
+    nodes_.reserve(refs.size() * 3 / 4 + 1);
     struct Task {
         u32 node, first, count, depth;
     };
@@ -213,7 +240,11 @@ void Occluder::build() {
         const Task t = todo.back();
         todo.pop_back();
         Box box, cbox;
-        for (u32 i = t.first; i < t.first + t.count; ++i) box.grow(refs[i].lo, refs[i].hi), cbox.grow(refs[i].c, refs[i].c);
+        for (u32 i = t.first; i < t.first + t.count; ++i) {
+            box.grow(refs[i].lo, refs[i].hi);
+            const float c[3] = {refs[i].c(0), refs[i].c(1), refs[i].c(2)};
+            cbox.grow(c, c);
+        }
         // Padded a little: a flat triangle's box has no thickness, which the ray's slab test could
         // miss in rounding.
         for (int k = 0; k < 3; ++k) nodes_[t.node].lo[k] = box.lo[k] - 1e-3f, nodes_[t.node].hi[k] = box.hi[k] + 1e-3f;
@@ -226,7 +257,7 @@ void Occluder::build() {
             Box bins[kBins];
             u32 counts[kBins] = {};
             const float scale = float(kBins) / span;
-            auto bin_of = [&](const Ref& r) { return std::min(kBins - 1, int((r.c[axis] - cbox.lo[axis]) * scale)); };
+            auto bin_of = [&](const Ref& r) { return std::min(kBins - 1, int((r.c(axis) - cbox.lo[axis]) * scale)); };
             for (u32 i = t.first; i < t.first + t.count; ++i) {
                 const int b = bin_of(refs[i]);
                 bins[b].grow(refs[i].lo, refs[i].hi), ++counts[b];
@@ -255,7 +286,7 @@ void Occluder::build() {
         }
         if (split == 0 && t.count > kLeafTris) { // deep in the tree, or no split found: halve it
             std::nth_element(refs.data() + t.first, refs.data() + t.first + t.count / 2, refs.data() + t.first + t.count,
-                             [&](const Ref& a, const Ref& b) { return a.c[axis] < b.c[axis]; });
+                             [&](const Ref& a, const Ref& b) { return a.c(axis) < b.c(axis); });
             split = t.first + t.count / 2;
         }
         if (split == 0) {

@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace gt3r::race {
@@ -30,7 +31,15 @@ public:
     // the textures of the scene::Model it was made from: for a caller that lets that model go once it is uploaded (a
     // course's scenery, some 70 MiB of it on a city course).
     void add(const render::GpuModel& model, int lod, const std::vector<scene::Texture>* textures);
-    // Builds the tree over the triangles added so far.
+    // The same for several models at once, in their order: room is made for all of their triangles once (a course's backdrop
+    // added after its scenery made the lists again, 40 MiB more at once on Grand Canyon).
+    struct Source {
+        const render::GpuModel* model = nullptr;
+        int lod = 0;
+        const std::vector<scene::Texture>* textures = nullptr;
+    };
+    void add(std::span<const Source> sources);
+    // Builds the tree over the triangles added so far (none when it throws: out of memory).
     void build();
     bool empty() const { return tris_.empty(); }
     // True if the ray from `o` along unit `d` hits a triangle within `max_dist`.
@@ -69,6 +78,7 @@ private:
     };
     void add_mesh(const std::array<float, 16>& transform, const scene::Vertex* vertices, size_t vertex_count, const u32* indices,
                   size_t index_count, const std::vector<scene::Primitive>& primitives, const std::vector<scene::Texture>* textures);
+    void build_tree();
     static void count(const std::vector<scene::Primitive>& primitives, size_t index_count, bool textures, size_t& tris, size_t& cuts);
     // Whether triangle `t` hides at barycentric (u, v).
     bool solid_at(const Tri& t, float u, float v) const;
