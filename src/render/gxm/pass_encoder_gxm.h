@@ -2,6 +2,7 @@
 // View3D::encode's calls on the Vita's GXM device (render/pass_encoder.h has the desktop's, on SDL_GPU): the same state,
 // set on the 2D renderer's context inside a 3D scene (gxm::Gpu3D::begin_scene).
 #if defined(__vita__)
+#include "base/log.h"
 #include "render/gxm/gpu3d.h"
 #include "render/view3d_internal.h"
 
@@ -340,7 +341,12 @@ public:
         if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp, stream_ = nullptr;
         if (fp != fragment_) sceGxmSetFragmentProgram(ctx_, fp), fragment_ = fp;
         gpu_.count_draw(vertex_slot, fragment_slot, count / 3);
-        if (gpu_.skipped(fragment_slot)) return;
+        if (gpu_.skipped(fragment_slot)) {
+            if (gpu_.skip_logging())
+                LOG_INFO("skipped draw %u: %u triangles, texture %dx%d", gpu_.skip_index_ - 1, count / 3, int(tex_w_),
+                         int(tex_h_));
+            return;
+        }
         const size_t stride = vertices_->vertices ? sizeof(gxm::CompactVertex) : 0;
         const u8* const stream = static_cast<const u8*>(vertices_->data) + ptrdiff_t(vertex_offset) * ptrdiff_t(stride);
         if (stream != stream_) sceGxmSetVertexStream(ctx_, 0, stream), stream_ = stream;

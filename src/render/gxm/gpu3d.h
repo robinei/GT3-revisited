@@ -166,7 +166,14 @@ public:
     // The draws and triangles of each program, by the kind of scene, summed over the period of the device's "GPU:" line
     // and logged after it ("GPU 3D:" lines, a frame's means). set_scene_kind: what the scenes begun from now on are.
     enum SceneKind { kMainView, kEnvCube, kOtherTarget, kSceneKinds };
-    void set_scene_kind(SceneKind k) { scene_kind_ = k; }
+    void set_scene_kind(SceneKind k) {
+        scene_kind_ = k, skip_index_ = 0;
+        if (k == kMainView) ++main_scenes_;
+    }
+    // GT3R_GXM_SKIP_LOG=<n>: the draws left out by GT3R_GXM_SKIP_RANGE in the n-th main-view scene are logged.
+    bool skip_logging() const { return skip_log_ && main_scenes_ == skip_log_ && scene_kind_ == kMainView; }
+    u32 skip_log_ = 0, skip_from_ = 0, skip_to_ = 0;
+    mutable u32 main_scenes_ = 0, skip_index_ = 0;
     void count_draw(unsigned vertex_slot, unsigned fragment_slot, u32 triangles) {
         Counts& c = counts_[scene_kind_];
         ++c.vertex_draws[vertex_slot], c.vertex_triangles[vertex_slot] += triangles;
@@ -176,7 +183,15 @@ public:
     void log_counts(uint64_t frames);
     // GT3R_GXM_SKIP=<names> (a measurement, through args.txt's --env): draws of the fragment programs named (the names in
     // the GPU 3D lines, comma-separated) are left out.
-    bool skipped(unsigned fragment_slot) const { return skip_ >> fragment_slot & 1; }
+    // GT3R_GXM_SKIP_RANGE=<a>-<b>: only those programs' draws a to b-1 of each main-view scene are left out (counted
+    // over the named programs' draws alone), to find which draws cost.
+    bool skipped(unsigned fragment_slot) const {
+        if (!(skip_ >> fragment_slot & 1)) return false;
+        if (skip_to_ == 0) return true;
+        if (scene_kind_ != kMainView) return false;
+        const u32 n = skip_index_++;
+        return n >= skip_from_ && n < skip_to_;
+    }
 
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
     // `face` >= 0: that face of a cube target.

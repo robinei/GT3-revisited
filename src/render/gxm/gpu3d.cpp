@@ -212,6 +212,12 @@ bool Gpu3D::create(Renderer2D* r2d) {
         for (unsigned k = 0; k < std::size(kFragmentNames); ++k)
             if (list.find(std::string(",") + kFragmentNames[k] + ",") != std::string::npos) skip_ |= uint64_t(1) << k;
         LOG_INFO("gxm 3D: GT3R_GXM_SKIP=%s leaves out those programs' draws (a measurement)", e);
+        if (const char* r = std::getenv("GT3R_GXM_SKIP_RANGE"); r && *r) {
+            unsigned a = 0, b = 0;
+            if (std::sscanf(r, "%u-%u", &a, &b) == 2 && b > a) skip_from_ = a, skip_to_ = b;
+            LOG_INFO("gxm 3D: only their draws %u to %u of each main-view scene", skip_from_, skip_to_);
+            if (const char* l = std::getenv("GT3R_GXM_SKIP_LOG")) skip_log_ = u32(std::strtoul(l, nullptr, 10));
+        }
     }
     trilinear_ = !env_is("GT3R_GXM_TRILINEAR", '0');
     if (intent_) {
