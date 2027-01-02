@@ -216,6 +216,59 @@ void tighten_primitive_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, c
     constexpr u32 kKeepWhole = scene::kAlphaBlend | scene::kAdditive | scene::kMultiplyDest | scene::kAlphaOnly | scene::kDepthOnly |
                                scene::kNoDepthWrite | scene::kCoplanarOverlay | scene::kGlass | scene::kDestAlphaTest |
                                scene::kAlphaFailBlend | scene::kFrameAlpha | scene::kDestAlphaAdd;
+    // GS AFAIL RGB_ONLY's passes (scene::kAlphaTest | kAlphaFailBlend, drawn as a passing half that writes its depth
+    // and a failing one that does not): where, in each of its triangles, the highest alpha of the texels it reads times
+    // its corners' highest stays under the reference, nothing passes (scene::kAlphaNeverPasses). A road's blended layer tested
+    // against the full 0x80 is one: its passing half shaded every pixel of the road to discard it.
+    for (GpuModel::MeshInfo& m : meshes)
+        for (scene::Primitive& p : m.primitives) {
+            constexpr u32 kHalves = scene::kAlphaTest | scene::kAlphaFailBlend;
+            if ((p.flags & kHalves) != kHalves || (p.flags & scene::kEnvironmentMap) || p.alpha_ref < 0 || p.texture < 0 ||
+                size_t(p.texture) >= textures.size())
+                continue;
+            const scene::Texture& t = textures[size_t(p.texture)];
+            const int w = int(t.width), h = int(t.height);
+            const size_t first = size_t(m.index_offset) + p.first_index;
+            if (w <= 0 || h <= 0 || t.rgba.size() < size_t(w) * size_t(h) || p.index_count < 3 || first + p.index_count > indices.size()) continue;
+            const bool clamp_u = t.clamp_u || (p.flags & scene::kClampU), clamp_v = t.clamp_v || (p.flags & scene::kClampV);
+            const bool mips = !t.no_mips && !t.nearest;
+            const u32* const texels = t.rgba.data();
+            u32 most = 0; // the highest texel alpha times vertex alpha of a triangle (255 x 255: the GS's 0x80)
+            size_t read = 0;
+            bool known = true;
+            for (size_t i = first; i + 2 < first + p.index_count && known; i += 3) {
+                float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                u32 texel_most = 0, vertex_most = 0;
+                for (int c = 0; c < 3 && known; ++c) {
+                    const size_t vi = size_t(s64(indices[i + size_t(c)]) + m.vertex_offset);
+                    if (vi >= vertices.size()) {
+                        known = false;
+                        break;
+                    }
+                    const float* uv = vertices[vi].uv;
+                    vertex_most = std::max(vertex_most, vertices[vi].color >> 24);
+                    if (c == 0) u0 = u1 = uv[0], v0 = v1 = uv[1];
+                    else u0 = std::min(u0, uv[0]), u1 = std::max(u1, uv[0]), v0 = std::min(v0, uv[1]), v1 = std::max(v1, uv[1]);
+                }
+                if (!known) break;
+                // (An axis read whole, wrapped: every texel of it.)
+                int x0 = 0, x1 = w - 1, y0 = 0, y1 = h - 1;
+                if (!span(u0, u1, w, clamp_u, mips, x0, x1)) x0 = 0, x1 = w - 1;
+                if (!span(v0, v1, h, clamp_v, mips, y0, y1)) y0 = 0, y1 = h - 1;
+                read += size_t(x1 - x0 + 1) * size_t(y1 - y0 + 1);
+                if (read > kBudget) {
+                    known = false;
+                    break;
+                }
+                for (int y = y0; y <= y1; ++y) {
+                    const u32* row = texels + size_t(((y % h) + h) % h) * size_t(w);
+                    for (int x = x0; x <= x1; ++x) texel_most = std::max(texel_most, row[((x % w) + w) % w] >> 24);
+                }
+                most = std::max(most, texel_most * vertex_most);
+            }
+            // (The test keeps alpha above the reference; as alpha_always_passes, an 8-bit step of margin.)
+            if (known && float(most) * (1.0f / 65025.0f) < p.alpha_ref - 0.004f) p.flags |= scene::kAlphaNeverPasses;
+        }
     std::vector<u8> least_of; // each triangle's lowest texel alpha (0 where it is not known)
     std::vector<u32> order;
     for (GpuModel::MeshInfo& m : meshes) {

@@ -74,6 +74,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // The guard band's planes, made again only for another pair of planes (the items mostly share one): GuardBand's test.
     std::optional<GuardBand> band;
     float band_near = 0, band_far = 0;
+    // GpuModel's tighter proofs (the PS Vita), and with them the draws they leave nothing to discard in go to the
+    // programs that cannot: a discard with a depth write is what the Vita's GPU shades slowest.
+    const bool tight_proof = GpuModel::tight_alpha_proof();
     auto no_clip_ok = [&](const DrawItem& it, const Vec3& center, float radius) {
         if (it.background || it.helper) return true;
         const float far = item_far(it, opt);
@@ -83,7 +86,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             return band->inside(center, radius);
         }
         if (far <= 0) return true;
-        if (clip_scale(it) != 1.0f) return false;
+        // (A scaled item, the backdrop: its far plane is item_far's, 1 / its scale as far, and the depth compared with
+        // it is the drawn position's as here. With the tighter proofs alone: the backdrop's ground and haze, drawn
+        // first and all over the picture, otherwise always in the programs that discard.)
+        if (clip_scale(it) != 1.0f && !tight_proof) return false;
         const float w = view_proj.at(3, 0) * center.x + view_proj.at(3, 1) * center.y +
                         view_proj.at(3, 2) * center.z + view_proj.at(3, 3);
         return w + radius < far;
@@ -388,6 +394,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                                                                                         : ti.min_alpha;
         }
         const u8 vert_min = pi < v.mesh->primitive_min_alpha.size() ? v.mesh->primitive_min_alpha[pi] : u8(0);
+        // Every texel and vertex at the full 0x80: above any reference under it, whatever the margin below (GS AFAIL's
+        // passes test against 0x80 less half a step). With GpuModel's tighter proof alone (the PS Vita).
+        if (tex_min == 255 && vert_min == 255 && aref < 1.0f && tight_proof) return true;
         return (float(tex_min) * float(vert_min)) * (1.0f / 65025.0f) > aref + 0.004f;
     };
     auto alpha_always_passes = [&](const Visible& v, const scene::Primitive& p, size_t pi, float aref) {
@@ -406,7 +415,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         if (!guard && pi < v.mesh->primitive_spheres.size()) {
             const float far = item_far(*v.item, opt);
             if (far <= 0) return true;
-            if (clip_scale(*v.item) == 1.0f) {
+            if (clip_scale(*v.item) == 1.0f || tight_proof) { // (as no_clip_ok)
                 const GpuModel::MeshInfo::Sphere& ps = v.mesh->primitive_spheres[pi];
                 const Vec3 c = v.is_id ? ps.center : v.world.transform_point(ps.center);
                 const float w = view_proj.at(3, 0) * c.x + view_proj.at(3, 1) * c.y +
@@ -474,6 +483,18 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             enc.draw(it->count, 1, it->first, 0);
             ++stats_.draw_calls;
         };
+        // GS AFAIL RGB_ONLY's halves of a pass none of whose fragments pass the alpha test (scene::kAlphaNeverPasses,
+        // GpuModel's proof from the texels and the vertices it was built with): no passing half, and the failing one
+        // below without its test. Not with the item's own texture or alpha above 1, a wheel's blur or a texture changed
+        // since (GpuModel::TextureInfo::dynamic): the two halves then, as without the proof.
+        // GT3R_AFAIL_JOIN=1 (a trial, off by default): every such pair as one blended draw, unproven. The two halves
+        // blend the same colour, so it is the same picture but for the depth the passing texels no longer write: what
+        // is drawn later behind them shows over them.
+        static const bool join_halves = [] { const char* e = std::getenv("GT3R_AFAIL_JOIN"); return e && *e == '1'; }();
+        const bool never_passes = (half == 1 || half == 2) && !v.item->texture && !v.item->wheel_blur && v.item->alpha <= 1.0f &&
+                                  ((join_halves && !(p.flags & scene::kFrameAlpha)) ||
+                                   ((p.flags & scene::kAlphaNeverPasses) && p.texture >= 0 && !model->textures()[size_t(p.texture)].dynamic));
+        if (never_passes && half == 1) return;
         const u32 prim_state = v.copies == 0 && pi < v.mesh->primitive_state.size() ? v.mesh->primitive_state[pi] : 0;
         if (prim_state && prim_state == last_prim.state && v.item == last_prim.item && half == last_prim.half &&
             pre_flags == last_prim.pre_flags && state_serial == last_prim.serial) {
@@ -547,8 +568,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             } else if (!(p.flags & scene::kKeepAlpha)) key.alpha = AlphaWrite::Write;
             frame_alpha_written_ = frame_alpha_written_ || key.alpha != AlphaWrite::Keep;
         }
-        // The failing fragments of a pass with GS TEST.AFAIL RGB_ONLY (half 2) leave the frame alpha.
-        if (half == 2 && (p.flags & scene::kFrameAlpha)) key.alpha = AlphaWrite::Keep;
+        // The failing fragments of a pass with GS TEST.AFAIL RGB_ONLY (half 2) leave the frame alpha. (A car's passes;
+        // with the tighter proofs, the PS Vita, every item's, as the GS: the half is then one of the blended passes
+        // Gpu3D draws without a discard.)
+        if (half == 2 && ((p.flags & scene::kFrameAlpha) || tight_proof)) key.alpha = AlphaWrite::Keep;
         // The frame alpha's full 0x80 in the stencil (PipelineKey::stencil): set by the passes that write
         // it, cleared by those writing less, and tested by the passes with GS TEST.DATE (DATM 0).
         // (In a picture over a transparent clear a reflection keeps the alpha, the glass's coverage, but tests and
@@ -629,6 +652,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         // Opaque-texture alpha-test elision: when min_tex_alpha * min_vert_alpha is guaranteed above
         // alpha_ref, the alpha test can never fail (restores Early-Z/LRZ and skips dead half==2 draws).
         bool alpha_test_active = (pre_flags & 1u) ? ((pre_flags & 4u) != 0) : ((p.flags & scene::kAlphaTest) != 0);
+        if (never_passes) alpha_test_active = false; // (the failing half: every fragment)
         if (!(pre_flags & 1u) && alpha_test_active && v.item->alpha >= 1.0f && !v.item->wheel_blur && !v.item->texture && !vertex_env_p &&
             half != 6) {
             const float aref = p.alpha_ref >= 0 ? p.alpha_ref : blended_p ? opt.blend_alpha_ref : opt.alpha_ref;
@@ -651,6 +675,14 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         if (key.plain && !key.clipped && !key.fx && !key.gs_filter && !key.spin_copy && !key.half_samples &&
             !key.depth_only && !key.depth_reset && !hdr_active_ && key.alpha != AlphaWrite::Only && !key.alpha_fill &&
             !key.alpha_zero && prim_no_clip && v.item->fade >= 1.0f && !alpha_test_active && half <= 1)
+            key.no_discard = true;
+        // With the tighter proofs (the PS Vita) also: the failing half of a pass none of whose fragments pass
+        // (never_passes: every fragment, untested). It has no pixel to drop, and is not one of the blended passes that
+        // Gpu3D draws without a discard (it writes the alpha). (Not a pass that writes the frame alpha alone: the
+        // opaque programs' alpha is not its texels'.)
+        if (tight_proof && key.alpha != AlphaWrite::Only && key.plain && !key.clipped && !key.fx && !key.gs_filter && !key.spin_copy && !key.half_samples &&
+            !key.depth_only && !key.depth_reset && !hdr_active_ && !key.alpha_fill && !key.alpha_zero && prim_no_clip &&
+            v.item->fade >= 1.0f && !alpha_test_active && (half <= 1 || (half == 2 && never_passes)))
             key.no_discard = true;
         // kAdditive | kEnvironmentMap: car reflection pass when kUnlit is set or nothing is
         // bound (the PS2 binds the env map at run time; a bound texture only supplies the

@@ -215,6 +215,7 @@ static void loosen_tex_min_alphas(std::vector<GpuModel::MeshInfo>& meshes, const
             const scene::Primitive& p = m.primitives[pi];
             if ((p.flags & scene::kAlphaTest) && p.texture >= 0 && size_t(p.texture) < textures.size())
                 m.primitive_tex_min_alpha[pi] = std::min(m.primitive_tex_min_alpha[pi], textures[size_t(p.texture)].min_alpha);
+            m.primitives[pi].flags &= ~u32(scene::kAlphaNeverPasses);
         }
 }
 

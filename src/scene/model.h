@@ -83,6 +83,10 @@ enum PrimitiveFlags : u32 {
     // alpha); kFullAlphaAll: all of them.
     kFullAlphaSome = 1u << 21,
     kFullAlphaAll = 1u << 22,
+    // With kAlphaTest | kAlphaFailBlend (GS AFAIL RGB_ONLY's two halves), set by GpuModel where it proves it
+    // (GpuModel::tight_alpha_proof: the PS Vita): no fragment passes the alpha test, its texels' highest alpha times
+    // its vertices' being under the reference. View3D then draws no passing half and the failing one without a test.
+    kAlphaNeverPasses = 1u << 23,
 };
 
 // Fixed-function lighting material of a lit primitive (GT3 cars: GTM1 material
