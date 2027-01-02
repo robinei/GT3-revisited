@@ -665,7 +665,7 @@ bool Gpu3D::upload(SDL_GPUTexture* t, const u32* rgba, const std::vector<std::ve
     const unsigned count = mips ? unsigned(levels->size()) + 1 : 1;
     static Palette palette; // (the render thread's)
     const size_t n = size_t(w) * h;
-    const unsigned bits = palette.build(rgba, n, 16) ? 4 : palette.build(rgba, n, 256) ? 8 : 32;
+    const unsigned bits = !palette.build(rgba, n, 256) ? 32 : palette.size() <= 16 ? 4 : 8; // (one pass: the palette 16 allowed gives)
     const TextureLayout layout = texture_layout(w, h, bits, count);
     const size_t palette_at = (layout.bytes + 63) & ~size_t(63);
     const size_t bytes = bits == 32 ? layout.bytes : palette_at + (bits == 4 ? 16u : 256u) * 4u;

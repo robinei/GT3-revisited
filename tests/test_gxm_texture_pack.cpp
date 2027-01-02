@@ -62,3 +62,29 @@ TEST(gxm_p4_puts_the_first_texel_in_the_low_nibble) {
     CHECK(out[0] == 0x10);
     CHECK(out[1] == 0x01);
 }
+
+TEST(gxm_levels_take_each_texels_nearest_colour) {
+    // A level of means (few of them the palette's own, many repeated, some sharing a slot of the kept indices) packed as each
+    // texel's own nearest entry would be, in both layouts.
+    std::vector<u32> base, level;
+    for (u32 i = 0; i < 200; ++i) base.push_back(0xFF000000u | (i * 0x01030507u & 0x00FFFFFFu));
+    Palette p;
+    CHECK(p.build(base.data(), base.size(), 256));
+    u32 seed = 1;
+    for (u32 i = 0; i < 64 * 64; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        level.push_back(i % 3 == 0 ? base[(seed >> 16) % 200] : ((seed >> 8) % 50) * 0x01010101u);
+    }
+    for (const u32 w : {64u, 60u}) {
+        const TextureLayout l = texture_layout(w, 64, 8, 1);
+        std::vector<u8> out(l.bytes, 0);
+        pack_level(l, level.data(), w, 64, &p, out.data());
+        bool same = true;
+        for (u32 y = 0; y < 64; ++y)
+            for (u32 x = 0; x < w; ++x) {
+                const size_t at = l.swizzled ? swizzled_index(x, y, w, 64) : size_t(y) * l.stride + x;
+                same = same && out[at] == p.index(level[size_t(y) * w + x]);
+            }
+        CHECK(same);
+    }
+}
