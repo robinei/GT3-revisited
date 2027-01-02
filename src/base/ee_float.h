@@ -107,6 +107,14 @@ struct F {
     double value() const { return to_double(bits); }
 };
 
+// The EE's greatest value (exponent 255, every other bit set), as the program writes it for a bound nothing reaches. A
+// native build's host reads that as NaN, which no comparison passes, so there it is +Inf: what an overflow gives there.
+#if GT3R_EE_NATIVE
+inline constexpr F kGreatest = F::raw(0x7F800000u);
+#else
+inline constexpr F kGreatest = F::raw(0x7FFFFFFFu);
+#endif
+
 // Inline fast paths of add / sub / mul (no flags), divide, square root, compare and the int conversions, for ports that
 // run every frame: the same results as the functions above (tests/test_ee_float.cpp checks them against each other).
 #if defined(_MSC_VER)

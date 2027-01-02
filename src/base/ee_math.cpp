@@ -175,7 +175,7 @@ F exp_later(F x, bool folded) {
     s = (((s + t6) + t7) + t8);
     const s32 e = s32(u32(k) + 0x7F); // (a 32-bit add: a saturated k wraps below 0)
     if (e < 0) return F{};
-    if (e >= 0x100) return F::raw(0x7FFFFFFF);
+    if (e >= 0x100) return kGreatest;
     return s * F::raw(u32(e) << 23);
 }
 
