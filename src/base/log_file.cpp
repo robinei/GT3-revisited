@@ -291,6 +291,11 @@ bool open(const std::string& dir) {
         g_redactor = make_redactor();
         g_last_flush = SDL_GetTicks();
         SDL_GetLogOutputFunction(&g_default, &g_default_data);
+#if defined(SDL_PLATFORM_VITA)
+        // (SDL's own output there opens ux0:data/SDL_Log.txt, appends the line and closes it again, for every line: on a
+        // file that grows across runs, some 25 ms a line after a few MiB, a frame of the ten-second reports 0.2 s long.)
+        g_default = nullptr, g_default_data = nullptr;
+#endif
         SDL_SetLogOutputFunction(output, nullptr);
         append_locked(header, true); // (not through the limiter: always whole)
     }
