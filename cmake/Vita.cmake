@@ -28,6 +28,10 @@ set(CMAKE_CXX_COMPILE_OPTIONS_PIE "")
 string(APPEND CMAKE_EXE_LINKER_FLAGS
        " -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -Wl,--wrap=pthread_create -Wl,--undefined=__wrap_pthread_create")
 
+# The heap's bytes in use, for every executable: src/platform/vita_heap.cpp counts newlib's allocations and releases (the
+# memory log's most in use while a race loads), brought out of the engine's archive as the pthread wrapper is.
+string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--wrap=_malloc_r -Wl,--wrap=_free_r -Wl,--undefined=__wrap__malloc_r")
+
 # The printf family, for every executable: newlib's lacks C99's formats (%zu, %jd, %td, %hhu, %a), which the engine and
 # its libraries use. src/platform/vita_printf.cpp wraps them with stb_sprintf, brought out of the engine's archive as the
 # pthread wrapper is.

@@ -191,12 +191,16 @@ void Log::startup(std::uint64_t now_ns) {
 
 void Log::entering(const std::string& course) {
     LOG_INFO("Memory entering %s: %s", course.c_str(), usage().c_str());
+    heap_peak(true);
     loading_ = true;
 }
 
 bool Log::frame(std::uint64_t now_ns) {
     if (!loading_ && now_ns - last_ns_ < 15'000'000'000ull) return false;
-    LOG_INFO("Memory%s: %s", loading_ ? " after race load" : "", usage().c_str());
+    // A load's most in use at once: what has to fit in the heap.
+    const std::uint64_t most = loading_ ? heap_peak(true) : 0;
+    LOG_INFO("Memory%s: %s%s", loading_ ? " after race load" : "", usage().c_str(),
+             most ? (", at most " + mib(most) + " of the heap in use while loading").c_str() : "");
     last_ns_ = now_ns;
     return std::exchange(loading_, false);
 }
