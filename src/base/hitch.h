@@ -17,6 +17,9 @@ struct Work {
     double steps_ms = 0, feedback_ms = 0, sound_ms = 0, setup_ms = 0, draw_ms = 0;
     // The environment cube (in setup_ms), the guard band's search (in draw_ms), the mirror (apart from both).
     double env_ms = 0, clip_ms = 0, mirror_ms = 0;
+    // Parts of draw_ms, for a screen to fill in as it likes (the race: the wet road's items, the glows, the view's draw and
+    // its finish); named by the screen's own log.
+    double part_ms[4] = {};
     u64 disc_reads = 0, disc_ns = 0;
 };
 inline thread_local Work work;
