@@ -103,7 +103,7 @@ unsigned CourseGround::maybe_inside(const TriTest& t, const float (&qx)[4], cons
 }
 
 void CourseGround::query(std::array<Ground, 4>& g, const Behaviour& how) const {
-    const F lowest = F::raw(gt3_program(how.rule(Rule::GroundMiss)) ? 0xFF7FFFFF : 0xFFFFFFFF);
+    const F lowest = gt3_program(how.rule(Rule::GroundMiss)) ? F::raw(0xFF7FFFFF) : ee::kLeast;
     const int hint = g[0].seg;
     const F zero = F::raw(0), one = F::raw(0x3F800000);
     std::array<int, 4> cells;

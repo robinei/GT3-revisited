@@ -97,7 +97,14 @@ u32 from_fixed(s32 v, int frac_bits);
 struct F {
     u32 bits = 0;
     constexpr F() = default;
+#if GT3R_EE_NATIVE
+    // (from_host's +-max for a host infinity or NaN is a NaN to a native build's host: +-Inf there, as kGreatest below)
+    explicit F(float host) : bits(from_host(host)) {
+        if ((bits & 0x7F800000u) == 0x7F800000u) bits &= 0xFF800000u;
+    }
+#else
     explicit F(float host) : bits(from_host(host)) {}
+#endif
     static constexpr F raw(u32 b) {
         F f;
         f.bits = b;
@@ -109,10 +116,14 @@ struct F {
 
 // The EE's greatest value (exponent 255, every other bit set), as the program writes it for a bound nothing reaches. A
 // native build's host reads that as NaN, which no comparison passes, so there it is +Inf: what an overflow gives there.
+// And its least, as the later programs write it for a height below every road: there the host's least finite value (GT3's
+// own word for that height), which every height is above and whose difference from itself is 0, as on the EE.
 #if GT3R_EE_NATIVE
 inline constexpr F kGreatest = F::raw(0x7F800000u);
+inline constexpr F kLeast = F::raw(0xFF7FFFFFu);
 #else
 inline constexpr F kGreatest = F::raw(0x7FFFFFFFu);
+inline constexpr F kLeast = F::raw(0xFFFFFFFFu);
 #endif
 
 // Inline fast paths of add / sub / mul (no flags), divide, square root, compare and the int conversions, for ports that
@@ -239,7 +250,9 @@ GT3R_EE_INLINE bool operator>(F a, F b) { return fast::host(a.bits) > fast::host
 GT3R_EE_INLINE bool operator>=(F a, F b) { return fast::host(a.bits) >= fast::host(b.bits); }
 GT3R_EE_INLINE F abs(F a) { return F::raw(fast::bits(__builtin_fabsf(fast::host(a.bits)))); }
 GT3R_EE_INLINE F sqrt(F a) { return F::raw(fast::sqrt(a.bits)); } // sqrt(|a|)
-inline F rsqrt(F a, F b) { return F::raw(rsqrt(a.bits, b.bits)); } // a / sqrt(|b|)
+// a / sqrt(|b|) with the host's instructions and the division's rule above: +-max for b = 0, which times a zero is a zero as
+// on the EE (the exact routine's +-0x7FFFFFFF is a NaN to the host, and a normalized zero vector would be NaNs).
+GT3R_EE_INLINE F rsqrt(F a, F b) { return F::raw(fast::div(a.bits, fast::sqrt(b.bits))); }
 // The PS2's multiply-add, the product rounded first: two instructions (no fused multiply-add).
 GT3R_EE_INLINE F madd(F acc, F b, F c) { return acc + b * c; }
 GT3R_EE_INLINE F msub(F acc, F b, F c) { return acc - b * c; }
