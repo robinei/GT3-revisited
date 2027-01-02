@@ -4,6 +4,7 @@
 #if defined(__vita__)
 #include "base/log.h"
 #include "render/gxm/gpu3d.h"
+#include "render/gxm/recorder.h"
 #include "render/view3d_internal.h"
 
 #include <cmath>
@@ -187,8 +188,11 @@ inline bool lights(const VertexLighting& v, Lights& o) {
 
 class PassEncoder {
 public:
+    // (On a recording thread, into its command list: render/gxm/recorder.h.)
     PassEncoder(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)
-        : gpu_(gxm::gpu3d()), device_(gpu_.device()), ctx_(device_.context()), frame_(device_.frame()) {}
+        : gpu_(gxm::gpu3d()), device_(gpu_.device()),
+          ctx_(gxm::Recorder::current_context() ? gxm::Recorder::current_context() : device_.context()), frame_(device_.frame()),
+          shared_(gxm::recorder().threads() > 0) {}
 
     // The pipeline's state, each part set only where it differs from what this encoder last set: most of a scene's
     // pipelines differ in their programs alone, which the draw sets (its own choice of them, and only when they change).
@@ -233,6 +237,17 @@ public:
                 continue;
             }
             const unsigned levels = t->levels > 1 && gpu_.trilinear() ? t->levels : 1; // (one: no blend of levels)
+            if (shared_) {
+                // (With recording threads the texture's kept descriptor is not written: two threads may bind it at once.)
+                SceGxmTexture g = t->gxm;
+                sceGxmTextureSetUAddrMode(&g, s->u);
+                sceGxmTextureSetVAddrMode(&g, s->v);
+                sceGxmTextureSetMinFilter(&g, s->min);
+                sceGxmTextureSetMagFilter(&g, s->mag);
+                sceGxmTextureSetMipFilter(&g, levels > 1 ? s->mip : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+                sceGxmSetFragmentTexture(ctx_, i, &g);
+                continue;
+            }
             if (t->bound_sampler != s || t->bound_levels != levels || std::memcmp(&t->bound_from, &t->gxm, sizeof t->gxm) != 0) {
                 SceGxmTexture g = t->gxm; // (the sampler's modes live in the texture's words)
                 sceGxmTextureSetUAddrMode(&g, s->u);
@@ -379,6 +394,7 @@ private:
     gxm::Device& device_;
     SceGxmContext* ctx_;
     uint64_t frame_;
+    const bool shared_; // recording threads run: textures' kept descriptors are left alone (bind_samplers)
     // GT3R_GXM_NULL=1 (through args.txt's --env): no GXM call is made and no block built or copied, so the `Frames:`
     // line's draw time is View3D::encode's own work; the difference from a run without it is this encoder's and GXM's.
     const bool null_ = null_encoder();

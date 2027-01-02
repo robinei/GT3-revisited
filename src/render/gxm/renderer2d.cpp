@@ -247,12 +247,17 @@ Texture2D* Renderer2D::wrap(const SceGxmTexture& gxm, int w, int h) {
     return t;
 }
 
+// The frame begun, if none is (no scene yet): the device waits for the frame that last used this one's slice of the
+// ring and starts the slice again, so nothing may take frame memory before it (Device::frame_alloc refuses).
+void Renderer2D::begin_frame() {
+    if (device_.in_frame()) return;
+    device_.begin_frame(false);
+    vertices_ = nullptr, indices_ = nullptr;
+    vertex_cap_ = index_cap_ = vertex_start_ = vertex_end_ = index_start_ = index_end_ = 0;
+}
+
 void Renderer2D::end_scene() {
-    if (!device_.in_frame()) {
-        device_.begin_frame(false);
-        vertices_ = nullptr, indices_ = nullptr;
-        vertex_cap_ = index_cap_ = vertex_start_ = vertex_end_ = index_start_ = index_end_ = 0;
-    }
+    begin_frame();
     flush();
     if (device_.in_scene()) device_.end_scene();
     state_set_ = false;
@@ -350,16 +355,13 @@ bool Renderer2D::update_yuv(Texture2D* t, const SDL_Rect* rect, const uint8_t* y
 
 void Renderer2D::set_target(Texture2D* t) {
     if (t == target_) return;
+    device_.run_recorded(); // (a 3D scene recorded for the display is run while the 2D draws there)
     flush();
     target_ = t;
 }
 
 void Renderer2D::ensure_scene() {
-    if (!device_.in_frame()) {
-        device_.begin_frame(false);
-        vertices_ = nullptr, indices_ = nullptr;
-        vertex_cap_ = index_cap_ = vertex_start_ = vertex_end_ = index_start_ = index_end_ = 0;
-    }
+    begin_frame();
     const Surface* want = target_ ? &target_->surface : nullptr;
     if (device_.in_scene() && device_.scene_surface() == want) {
         if (!want) emit_pending_clear();
@@ -435,6 +437,7 @@ void Renderer2D::flush() {
 }
 
 void Renderer2D::begin_draw(const State& s, unsigned vertex_count, unsigned index_count) {
+    device_.run_recorded(); // (the 3D recorded before this draw goes under it)
     ensure_scene();
     const bool same = s == state_;
     const bool room = vertices_ && vertex_end_ + vertex_count <= vertex_cap_ && index_end_ + index_count <= index_cap_ &&
@@ -609,6 +612,7 @@ Renderer2D::State Renderer2D::texture_state(Texture2D* t, bool wrap_u, bool wrap
 // Drawing
 
 void Renderer2D::clear() {
+    device_.run_recorded();
     if (!target_) { // (emit_pending_clear; a later clear covers it)
         pending_clear_ = true, clear_color_ = draw_color;
         if (device_.in_scene() && !device_.scene_surface()) emit_pending_clear(); // (a scene on it already open: in its order)
@@ -783,6 +787,7 @@ SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {
     }
     const SDL_Rect whole{0, 0, target_ ? target_->pub.w : int(device_.options().width), target_ ? target_->pub.h : int(device_.options().height)};
     if (!SDL_GetRectIntersection(&r, &whole, &r)) return nullptr;
+    device_.run_recorded();
     if (!target_ && pending_clear_) ensure_scene(); // (the clear drawn)
     flush();
     device_.finish();
@@ -797,6 +802,7 @@ SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {
 }
 
 void Renderer2D::present() {
+    device_.run_recorded();
     if (pending_clear_) { // (the clear drawn)
         Texture2D* target = target_;
         target_ = nullptr;

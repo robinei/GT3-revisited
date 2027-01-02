@@ -69,6 +69,9 @@ public:
     Texture2D* wrap(const SceGxmTexture& gxm, int w, int h);
     // Sends what is batched and ends the scene, for a 3D scene on another surface (its frame begun if it was not).
     void end_scene();
+    // Begins the frame when none is begun (no scene): before anything takes frame memory (Device::frame_alloc), which a
+    // scene recorded on another thread does before any scene begins (render/gxm/recorder.h).
+    void begin_frame();
     // In the scene the 3D renderer began: every pixel (in its region clip) set to `c`, nothing else tested or written.
     void fill_scene(const SDL_FColor& c);
     bool update_texture(Texture2D* t, const SDL_Rect* rect, const void* pixels, int pitch);

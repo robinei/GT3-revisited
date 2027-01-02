@@ -1,5 +1,6 @@
 #if defined(__vita__)
 #include "render/gxm/gpu3d.h"
+#include "render/gxm/recorder.h"
 #include "render/guard_band.h"
 
 #include "base/log.h"
@@ -308,6 +309,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
         opaque.colorDst = opaque.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
         resample_fragment_ = d.fragment_program(rf, qv, &opaque);
     }
+    recorder().start(d);
     return true;
 }
 
@@ -315,6 +317,7 @@ bool Gpu3D::resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, con
                      SDL_GPUBuffer* quad_ib) {
     if (!quad_vertex_ || !resample_fragment_ || !src || !dst || !dst->surface.target || !quad_vb || !quad_ib) return false;
     Device& d = device();
+    begin_frame(); // (the uniforms are taken before the scene begins: not from a frame not yet begun)
     void* uniforms = d.frame_alloc(sizeof u, 16);
     if (!uniforms) return false;
     std::memcpy(uniforms, u, sizeof u);
@@ -343,6 +346,7 @@ bool Gpu3D::resample(SDL_GPUTexture* src, SDL_GPUTexture* dst, int w, int h, con
 }
 
 void Gpu3D::destroy() {
+    recorder().stop();
     for (auto& [t, when] : released_) {
         delete[] t->faces;
         delete t;
@@ -359,6 +363,7 @@ SDL_GPUGraphicsPipeline* Gpu3D::pipeline(const PipelineKey& key) {
     const bool sphere = key.env_refl && env_sphere_ && intent_;
     const bool cube = key.env_refl && !sphere && env_cube_ && env_cube_id_;
     const u64 packed = key.pack() | (cube ? 1ull << 63 : 0ull) | (sphere ? 1ull << 62 : 0ull);
+    const std::lock_guard<std::mutex> lock(pipelines_m_); // (the recording threads' views ask too)
     auto it = pipelines_.find(packed);
     if (it != pipelines_.end()) return it->second;
     SDL_GPUGraphicsPipeline* p = make_pipeline(key);
@@ -788,7 +793,10 @@ SDL_GPUTexture* Gpu3D::create_cube_copy(const SDL_GPUTexture& cube) {
     return t;
 }
 
+void Gpu3D::begin_frame() { r2d_->begin_frame(); }
+
 void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h, int face) {
+    device().run_recorded(); // (the scenes recorded before this one first)
     r2d_->end_scene();
     Device& d = device();
     d.begin_scene(face >= 0 && target->faces ? &target->faces[face] : &target->surface);
@@ -805,6 +813,7 @@ void Gpu3D::end_scene() { device().end_scene(); }
 // The 3D's draws inside the display buffer's scene (the 2D renderer's): no scene begun or ended when one is open there.
 // The display's depth and stencil start from the 3D's background values (gxm_device.cpp), which the 2D never writes.
 bool Gpu3D::begin_display_scene(int w, int h) {
+    device().run_recorded();
     if (!r2d_->begin_3d()) return false;
     SceGxmContext* ctx = device().context();
     const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
@@ -847,6 +856,15 @@ void Gpu3D::log_counts(uint64_t frames) {
                  list(c.vertex_draws, c.vertex_triangles, kVertexNames, kVertexPrograms).c_str());
     }
     for (Counts& c : counts_) c = {};
+    if (recorder().threads()) {
+        // The recording threads (render/gxm/recorder.h): their lists a frame, their time in them, and how long the main
+        // thread waited for lists it came to run.
+        uint64_t work = 0, wait = 0;
+        uint32_t jobs = 0;
+        recorder().take_times(work, wait, jobs);
+        LOG_INFO("GPU threads: %u recording; a frame: %.1f lists, %.2f ms recording (all threads), the main thread waited %.2f ms",
+                 recorder().threads(), double(jobs) / n, double(work) / 1e3 / n, double(wait) / 1e3 / n);
+    }
 }
 
 void Gpu3D::end_display_scene() { r2d_->end_3d(); }

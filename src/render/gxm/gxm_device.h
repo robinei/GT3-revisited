@@ -14,8 +14,10 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -76,7 +78,7 @@ public:
     // begin_scene's).
     void begin_frame(bool begin_back = true);
     void end_frame(); // ends the frame's last scene (on the back buffer) and queues the buffer for the next vsync
-    bool in_frame() const { return in_frame_; }
+    bool in_frame() const { return in_frame_.load(std::memory_order_acquire); }
 
     // Within a frame, a scene on another surface (null: the back buffer); the one open is ended first. A scene begun
     // on a surface drawn earlier in the frame starts from what is there.
@@ -93,6 +95,14 @@ public:
     // A render target of this size for Surfaces (made once per size, kept).
     SceGxmRenderTarget* render_target(unsigned width, unsigned height);
 
+    // Scenes recorded on other threads and not yet run (render/gxm/view3d_gxm.cpp): `run` runs them in their order. It is
+    // called once, before the next scene begins (Gpu3D's), the 2D renderer draws, the frame ends or the CPU waits for the
+    // GPU.
+    void set_recorded(void (*run)()) { recorded_ = run; }
+    void run_recorded() {
+        if (void (*run)() = recorded_) recorded_ = nullptr, run();
+    }
+
     // Whether the GPU has finished frame `f` (frame() is the one being recorded).
     bool finished(uint64_t f) const;
     // Waits for all work submitted so far (ending an open scene): for reading back.
@@ -100,8 +110,13 @@ public:
     // Frees `p` to its pool once the GPU has finished the frame being recorded.
     void release_later(Pool& pool, void* p);
 
-    // What the frame writes for the GPU: valid until the GPU has finished this frame. Null when the slice is full.
+    // What the frame writes for the GPU: valid until the GPU has finished this frame. Null when the slice is full, and
+    // outside a frame: before begin_frame the slice may still be read by the GPU (its last frame is not waited for yet)
+    // and begin_frame starts it again from its first byte, under whatever was taken before.
+    // (Any thread may take from it within the frame: the recording threads' lists do, render/gxm/recorder.h.)
     void* frame_alloc(size_t bytes, size_t align = 16);
+    // Whether [p, p + bytes) lies in the slice of the frame being recorded (a command list's memory is checked so).
+    bool in_frame_ring(const void* p, size_t bytes = 1) const;
 
     // Programs from compiled .gxp data (render/gxm/shaders/generated). The data must outlive the device.
     SceGxmShaderPatcherId register_program(const void* gxp);
@@ -140,10 +155,12 @@ private:
     Timing timing_;
     bool serial_ = false; // GT3R_GXM_SERIAL
     void (*timing_hook_)(uint64_t frames) = nullptr;
+    void (*recorded_)() = nullptr;
     DeviceOptions options_;
     SceGxmContext* context_ = nullptr;
     SceGxmRenderTarget* render_target_ = nullptr;
     SceGxmShaderPatcher* patcher_ = nullptr;
+    std::mutex patcher_m_; // (the recording threads' views link programs too: render/gxm/recorder.h)
 
     struct Block {
         SceUID uid = -1;
@@ -164,11 +181,12 @@ private:
     Pool cdram_, main_;
     // The ring: kDisplayBuffers slices; a notification per slice says the GPU finished the frame that used it.
     uint8_t* ring_base_ = nullptr;
-    size_t ring_used_ = 0;
+    std::atomic<size_t> ring_used_{0};
     volatile uint32_t* fence_ = nullptr; // the notification region's words, one per slice
     uint32_t fence_value_[kDisplayBuffers] = {};
     uint64_t frame_ = 0;
-    bool in_frame_ = false, in_scene_ = false;
+    std::atomic<bool> in_frame_{false}; // (the recording threads ask: frame_alloc)
+    bool in_scene_ = false;
     const Surface* scene_surface_ = nullptr;
     unsigned scenes_ = 0;
 

@@ -553,6 +553,18 @@ public:
              options);
     }
 
+    // The next draw may finish its picture later, at finish(), which must then come before anything else draws: on the
+    // PS Vita with recording threads (render/gxm/recorder.h) its scene is recorded on another core meanwhile, and the
+    // screen overlay (DrawOptions::overlay) is read and drawn at finish(). The items and options given to that draw must
+    // stay as they are until then. False elsewhere: the draw is whole, and finish() does nothing.
+#if defined(__vita__)
+    bool draw_behind();
+    void finish();
+#else
+    bool draw_behind() { return false; }
+    void finish() {}
+#endif
+
     // Renders straight into `target` (`w` x `h`, the context's colour format: a VR eye's canvas, a menu icon or stage
     // target), the multisampled picture resolved into it (or 1-sample directly when `one_sample` is set); no composite
     // pass. Records into `batch_cmd` when given, else acquires and submits a command buffer. False on failure.
@@ -977,6 +989,18 @@ private:
     bool scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
                    const std::vector<DrawItem>& items, const DrawOptions& opt, bool guard = false, bool display = false);
     bool on_display_ = false; // the last picture went straight to the display: none kept to read
+    // Scenes recorded on the recording threads (render/gxm/recorder.h), run in order when anything next draws
+    // (render/gxm/view3d_gxm.cpp). record_scene: false when the scene is to be drawn here and now.
+    struct Recorded;
+    bool record_scene(SDL_GPUTexture* target, int w, int h, int face, const Mat4& view, const Mat4& proj, const Vec3& eye,
+                      const std::vector<DrawItem>& items, const DrawOptions& opt, const std::vector<PrePlaced>* preplaced,
+                      bool display, bool keep_stats);
+    static void record_job(void* arg);
+    static void run_recorded();
+    std::vector<DrawItem> cube_items_; // render_env_cube's items while its faces are recorded (cube_placed_ points here)
+    bool later_ = false;                         // draw_behind: the next draw's overlay waits for finish
+    const ScreenBatch* later_overlay_ = nullptr; // (and the renderer it goes to)
+    SDL_Renderer* later_renderer_ = nullptr;
     SDL_GPUTexture* cube_copy_ = nullptr; // the cube sampled in Vita3K (render/gxm/view3d_gxm.cpp)
 #endif
     // Photo mode's running mean (DrawOptions::accumulate): accum_count_ pictures of

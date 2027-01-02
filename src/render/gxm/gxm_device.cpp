@@ -330,7 +330,7 @@ void Device::begin_frame(bool begin_back) {
     }
     for (const Release& r : releases_[slice]) r.pool->release(r.p);
     releases_[slice].clear();
-    ring_used_ = 0;
+    ring_used_.store(0, std::memory_order_relaxed);
     in_frame_ = true;
     scenes_ = 0;
     if (begin_back) begin_scene(nullptr);
@@ -428,6 +428,7 @@ void Device::log_timing(uint64_t now) {
 }
 
 void Device::finish() {
+    run_recorded();
     if (in_scene_) end_scene();
     const uint64_t t = now_us();
     sceGxmFinish(context_);
@@ -444,15 +445,32 @@ void Device::release_later(Pool& pool, void* p) {
 }
 
 void* Device::frame_alloc(size_t bytes, size_t align) {
-    const size_t at = align_up(ring_used_, align);
-    if (at + bytes > options_.frame_ring) return ++timing_.ring_full, nullptr;
-    ring_used_ = at + bytes;
-    timing_.ring_peak = std::max(timing_.ring_peak, ring_used_);
+    // Not before the frame has begun: the slice's last frame is not waited for until then, and begin_frame starts the
+    // slice again from its first byte, so what is taken now would lie under what the frame takes later (a command list
+    // recorded there froze the Vita: the GPU followed VDM words other data had been written over).
+    if (!in_frame_.load(std::memory_order_acquire)) {
+        static std::atomic<int> warned{0};
+        if (warned++ < 4) LOG_WARN("gxm: frame memory asked for outside a frame (%zu bytes): refused", bytes);
+        return nullptr;
+    }
+    size_t used = ring_used_.load(std::memory_order_relaxed), at;
+    do {
+        at = align_up(used, align);
+        if (at + bytes > options_.frame_ring) return ++timing_.ring_full, nullptr; // (a count: a lost increment is harmless)
+    } while (!ring_used_.compare_exchange_weak(used, at + bytes, std::memory_order_relaxed));
+    if (at + bytes > timing_.ring_peak) timing_.ring_peak = at + bytes; // (as ring_full)
     return ring_base_ + size_t(frame_ % kDisplayBuffers) * options_.frame_ring + at;
+}
+
+bool Device::in_frame_ring(const void* p, size_t bytes) const {
+    const uint8_t* const first = ring_base_ + size_t(frame_ % kDisplayBuffers) * options_.frame_ring;
+    const auto* const at = static_cast<const uint8_t*>(p);
+    return in_frame() && at >= first && bytes <= options_.frame_ring && size_t(at - first) <= options_.frame_ring - bytes;
 }
 
 void Device::end_frame() {
     if (!in_frame_) return;
+    run_recorded();
     if (!in_scene_ || scene_surface_) begin_scene(nullptr); // the frame ends on the back buffer
     const unsigned slice = unsigned(frame_ % kDisplayBuffers);
     SceGxmNotification done{&fence_[slice], uint32_t(frame_ + 1)};
@@ -482,6 +500,7 @@ void Device::end_frame() {
 SceGxmShaderPatcherId Device::register_program(const void* gxp) {
     const auto* program = static_cast<const SceGxmProgram*>(gxp);
     SceGxmShaderPatcherId id = nullptr;
+    const std::lock_guard<std::mutex> lock(patcher_m_);
     if (!ok(sceGxmProgramCheck(program), "sceGxmProgramCheck") ||
         !ok(sceGxmShaderPatcherRegisterProgram(patcher_, program, &id), "sceGxmShaderPatcherRegisterProgram"))
         return nullptr;
@@ -491,6 +510,7 @@ SceGxmShaderPatcherId Device::register_program(const void* gxp) {
 SceGxmVertexProgram* Device::vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute* attributes, unsigned attribute_count,
                                             const SceGxmVertexStream* streams, unsigned stream_count) {
     SceGxmVertexProgram* p = nullptr;
+    const std::lock_guard<std::mutex> lock(patcher_m_);
     if (!ok(sceGxmShaderPatcherCreateVertexProgram(patcher_, id, attributes, attribute_count, streams, stream_count, &p),
             "sceGxmShaderPatcherCreateVertexProgram"))
         return nullptr;
@@ -499,6 +519,7 @@ SceGxmVertexProgram* Device::vertex_program(SceGxmShaderPatcherId id, const SceG
 
 SceGxmFragmentProgram* Device::fragment_program(SceGxmShaderPatcherId id, SceGxmShaderPatcherId vertex_id, const SceGxmBlendInfo* blend) {
     SceGxmFragmentProgram* p = nullptr;
+    const std::lock_guard<std::mutex> lock(patcher_m_);
     if (!ok(sceGxmShaderPatcherCreateFragmentProgram(patcher_, id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, multisample(), blend,
                                                      sceGxmShaderPatcherGetProgramFromId(vertex_id), &p),
             "sceGxmShaderPatcherCreateFragmentProgram"))

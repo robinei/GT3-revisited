@@ -14,6 +14,7 @@
 #include <psp2/gxm.h>
 
 #include <cstdint>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -166,18 +167,23 @@ public:
     // The draws and triangles of each program, by the kind of scene, summed over the period of the device's "GPU:" line
     // and logged after it ("GPU 3D:" lines, a frame's means). set_scene_kind: what the scenes begun from now on are.
     enum SceneKind { kMainView, kEnvCube, kOtherTarget, kSceneKinds };
+    // (The scene kind and set_env_cube's, set_env_sphere's flags are each thread's own: a recording thread's scenes are
+    // not the main thread's, render/gxm/recorder.h. The counts add atomically.)
     void set_scene_kind(SceneKind k) {
         scene_kind_ = k, skip_index_ = 0;
         if (k == kMainView) ++main_scenes_;
     }
+    SceneKind scene_kind() const { return scene_kind_; }
     // GT3R_GXM_SKIP_LOG=<n>: the draws left out by GT3R_GXM_SKIP_RANGE in the n-th main-view scene are logged.
     bool skip_logging() const { return skip_log_ && main_scenes_ == skip_log_ && scene_kind_ == kMainView; }
     u32 skip_log_ = 0, skip_from_ = 0, skip_to_ = 0;
-    mutable u32 main_scenes_ = 0, skip_index_ = 0;
+    static inline thread_local u32 main_scenes_ = 0, skip_index_ = 0; // (each thread's own, as the scene kind)
     void count_draw(unsigned vertex_slot, unsigned fragment_slot, u32 triangles) {
         Counts& c = counts_[scene_kind_];
-        ++c.vertex_draws[vertex_slot], c.vertex_triangles[vertex_slot] += triangles;
-        ++c.fragment_draws[fragment_slot], c.fragment_triangles[fragment_slot] += triangles;
+        __atomic_fetch_add(&c.vertex_draws[vertex_slot], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.vertex_triangles[vertex_slot], triangles, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.fragment_draws[fragment_slot], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&c.fragment_triangles[fragment_slot], triangles, __ATOMIC_RELAXED);
     }
     uint64_t skip_ = 0;
     void log_counts(uint64_t frames);
@@ -193,6 +199,8 @@ public:
         return n >= skip_from_ && n < skip_to_;
     }
 
+    // The frame begun if it is not (Renderer2D::begin_frame): before frame memory is taken for a scene not yet begun.
+    void begin_frame();
     // A 3D scene on `target` (the 2D renderer's scene ended first), its viewport w x h at the target's corner.
     // `face` >= 0: that face of a cube target.
     void begin_scene(SDL_GPUTexture* target, int w, int h, int face = -1);
@@ -220,7 +228,7 @@ private:
                  kIntentTestKeep, kIntentTestUvrKeep, kIntentFadeKeep, kIntentFadeUvrKeep, kFragmentPrograms };
     SceGxmShaderPatcherId intent_fragment_ids_[kFragmentPrograms] = {}; // (kIntentOpaque and after)
     bool intent_ = false, trilinear_ = true;
-    SceneKind scene_kind_ = kOtherTarget;
+    static inline thread_local SceneKind scene_kind_ = kOtherTarget;
     struct Counts {
         u32 scenes = 0;
         u32 vertex_draws[kVertexPrograms] = {}, vertex_triangles[kVertexPrograms] = {};
@@ -228,10 +236,11 @@ private:
     } counts_[kSceneKinds];
     SceGxmShaderPatcherId vertex_ids_[kVertexPrograms] = {}; // by VertexStage, then the lean two, then the intent five
     SceGxmShaderPatcherId env_cube_id_ = nullptr; // model_frag_env_cube
-    bool env_cube_ = false;
-    bool env_sphere_ = false;
+    static inline thread_local bool env_cube_ = false;
+    static inline thread_local bool env_sphere_ = false;
     SceGxmShaderPatcherId fragment_ids_[17] = {}; // by FragmentStage
     std::unordered_map<u64, SDL_GPUGraphicsPipeline*> pipelines_;
+    std::mutex pipelines_m_;
     SceGxmVertexProgram* vertex_programs_[kVertexPrograms][2] = {}; // as vertex_ids_, for 16-bit and 32-bit indices
     SceGxmVertexProgram* quad_vertex_ = nullptr;
     SceGxmFragmentProgram* resample_fragment_ = nullptr;

@@ -10,6 +10,7 @@
 #include "base/log.h"
 #include "render/guard_band.h"
 #include "render/gxm/gpu3d.h"
+#include "render/gxm/recorder.h"
 #include "render/screen_batch.h"
 #include "render/gxm/renderer2d.h"
 #include "render/view3d_internal.h"
@@ -25,6 +26,7 @@ using gxm::gpu3d;
 using namespace view3d_internal;
 
 View3D::~View3D() {
+    if (gpu3d().ready()) gpu3d().device().run_recorded(); // (no scene of its recorded behind outlives it)
     release_target();
     release_offscreen();
     gpu3d().release_texture(placeholder_cube_);
@@ -134,6 +136,170 @@ SDL_GPUTexture* View3D::placeholder_cube() {
     return placeholder_cube_;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Scenes recorded behind (render/gxm/recorder.h). A scene's draws are View3D::encode's, made on a recording thread by a
+// View3D of that thread's own (its scratch: the visible list, the sorts, the pipeline cache), into a command list; the
+// main thread runs the lists in the order the scenes were asked for, each in its own scene, when anything next draws
+// (Device::run_recorded). The GPU sees what it would have seen. Not with the guard band (the exact programs): its pieces
+// are the view's own.
+
+struct View3D::Recorded {
+    View3D* from = nullptr;
+    int job = -1;
+    SDL_GPUTexture* target = nullptr; // (null: the display's scene)
+    int w = 0, h = 0, face = -1;
+    gxm::Gpu3D::SceneKind kind = gxm::Gpu3D::kOtherTarget;
+    bool env_cube = false, env_sphere = false, keep_stats = false;
+    float clear[4] = {};
+    Mat4 view, proj;
+    Vec3 eye;
+    const std::vector<DrawItem>* items = nullptr; // own_items or the caller's (draw_behind: theirs until finish)
+    const DrawOptions* opt = nullptr;
+    std::vector<DrawItem> own_items;
+    DrawOptions own_opt;
+    const std::vector<PrePlaced>* preplaced = nullptr; // (the cube's faces: from's cube_placed_, kept until run)
+    int offscreen_w = 0, offscreen_h = 0;
+    DrawStats stats;
+    bool frame_alpha_written = false;
+
+    static Recorded list[gxm::Recorder::kMaxJobs];
+    static unsigned count;
+};
+View3D::Recorded View3D::Recorded::list[gxm::Recorder::kMaxJobs];
+unsigned View3D::Recorded::count = 0;
+
+namespace {
+// The recording thread's own view (never freed: it borrows the placeholder cube and the quad of the views it draws for).
+View3D& thread_view(GpuContext& ctx) {
+    thread_local View3D* v = nullptr;
+    if (!v) v = new View3D(ctx);
+    return *v;
+}
+} // namespace
+
+// On a recording thread: the scene's draws, as scene_gxm and render_env_cube make them on the main thread.
+void View3D::record_job(void* arg) {
+    Recorded& r = *static_cast<Recorded*>(arg);
+    View3D& v = thread_view(r.from->ctx_);
+    v.placeholder_cube_ = r.from->placeholder_cube_, v.quad_vb_ = r.from->quad_vb_, v.quad_ib_ = r.from->quad_ib_;
+    v.guard_on_ = false, v.hdr_active_ = false, v.osp_pass_ = 0, v.osp_rest_ = false, v.one_sample_pass_ = false;
+    v.frame_alpha_written_ = false;
+    v.spin_rects_.clear();
+    v.spin_px_ = 0;
+    v.offscreen_w_ = r.offscreen_w, v.offscreen_h_ = r.offscreen_h;
+    gxm::Gpu3D& g = gpu3d();
+    g.set_env_cube(r.env_cube), g.set_env_sphere(r.env_sphere), g.set_scene_kind(r.kind);
+    if (r.preplaced) {
+        v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::All, r.preplaced);
+    } else {
+        v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::Early);
+        const DrawStats early = v.stats_;
+        v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::Late);
+        v.stats_.meshes_drawn += early.meshes_drawn, v.stats_.meshes_culled += early.meshes_culled;
+        v.stats_.draw_calls += early.draw_calls, v.stats_.triangles += early.triangles;
+    }
+    r.stats = v.stats_;
+    r.frame_alpha_written = v.frame_alpha_written_;
+}
+
+// On the main thread (Device::run_recorded): the recorded scenes, in order, each begun, cleared, its list run and ended.
+void View3D::run_recorded() {
+    gxm::Gpu3D& g = gpu3d();
+    const gxm::Gpu3D::SceneKind kind = g.scene_kind();
+    const unsigned n = Recorded::count;
+    Recorded::count = 0; // (first: a scene begun below asks again, and finds none)
+    for (unsigned i = 0; i < n; ++i) {
+        Recorded& r = Recorded::list[i];
+        g.set_scene_kind(r.kind);
+        const bool open = r.target ? (g.begin_scene(r.target, r.w, r.h, r.face), true) : g.begin_display_scene(r.w, r.h);
+        if (open) {
+            g.renderer2d().fill_scene({r.clear[0], r.clear[1], r.clear[2], r.clear[3]});
+            gxm::recorder().execute(r.job);
+            if (r.target) g.end_scene();
+            else g.end_display_scene();
+            gxm::recorder().ended(r.job);
+        } else {
+            gxm::recorder().wait(r.job);
+        }
+        if (r.keep_stats) r.from->stats_ = r.stats, r.from->frame_alpha_written_ = r.frame_alpha_written;
+        r.from = nullptr, r.items = nullptr, r.opt = nullptr, r.preplaced = nullptr;
+    }
+    g.set_scene_kind(kind);
+}
+
+// The scene (as scene_gxm's or a face of render_env_cube's) recorded behind; false when it is to be drawn here and now:
+// no recording threads, a scene no recording thread can take, the display's scene while the 2D draws into a texture.
+// The items and options are copied unless draw_behind's finish() comes for them.
+bool View3D::record_scene(SDL_GPUTexture* target, int w, int h, int face, const Mat4& view, const Mat4& proj, const Vec3& eye,
+                          const std::vector<DrawItem>& items, const DrawOptions& opt, const std::vector<PrePlaced>* preplaced,
+                          bool display, bool keep_stats) {
+    gxm::Recorder& rec = gxm::recorder();
+    gxm::Gpu3D& g = gpu3d();
+    // (The display's scene only under draw_behind: the overlay drawn right after it would run it at once.)
+    if (!rec.threads() || opt.wire != WireMode::Off || (display && (!later_ || g.renderer2d().target()))) return false;
+    // GT3R_GXM_RECORD=<mask> (through args.txt's --env; to bring the recording up on the device in steps): 1 the
+    // environment cube's faces, 2 the other scenes into targets, 4 the view on the display. All by default.
+    static const unsigned scope = [] {
+        const char* e = std::getenv("GT3R_GXM_RECORD");
+        const unsigned mask = e && *e ? unsigned(std::strtoul(e, nullptr, 0)) & 7u : 7u;
+        if (mask != 7u) LOG_INFO("gxm: recording only scenes of mask %u (GT3R_GXM_RECORD: 1 cube faces, 2 targets, 4 the display's view)", mask);
+        return mask;
+    }();
+    if (!(scope & (face >= 0 ? 1u : display ? 4u : 2u))) return false;
+    // The frame begun before a thread takes its memory for the list: the first scene of a frame is often one recorded
+    // here, and until the frame has begun its slice of the ring is neither waited for nor started again
+    // (Device::begin_frame, frame_alloc).
+    g.begin_frame();
+    if (Recorded::count == gxm::Recorder::kMaxJobs) g.device().run_recorded(); // (all taken: those first)
+    // What the recording thread's view borrows, made here.
+    placeholder_cube();
+    if (!ensure_quad()) return false;
+    Recorded& r = Recorded::list[Recorded::count];
+    r.from = this;
+    r.target = display ? nullptr : target;
+    r.w = w, r.h = h, r.face = face;
+    r.kind = g.scene_kind();
+    r.env_cube = opt.env_cube && !opt.env_sphere, r.env_sphere = opt.env_sphere != nullptr;
+    if (face >= 0) r.env_cube = r.env_sphere = false; // (render_env_cube: the gradient)
+    r.keep_stats = keep_stats;
+    for (int i = 0; i < 4; ++i) r.clear[i] = opt.clear[i];
+    if (face >= 0) r.clear[3] = 1.0f;
+    r.view = view, r.proj = proj, r.eye = eye;
+    if (preplaced) { // (render_env_cube's faces: its own copy, cube_items_, which cube_placed_ points into)
+        r.own_opt = opt;
+        r.items = &items, r.opt = &r.own_opt;
+    } else if (later_ && display) {
+        r.items = &items, r.opt = &opt;
+    } else {
+        r.own_items.assign(items.begin(), items.end());
+        r.own_opt = opt;
+        r.items = &r.own_items, r.opt = &r.own_opt;
+    }
+    r.preplaced = preplaced;
+    r.offscreen_w = offscreen_w_, r.offscreen_h = offscreen_h_;
+    r.job = rec.submit(record_job, &r, unsigned(w), unsigned(h));
+    if (r.job < 0) {
+        r.from = nullptr;
+        return false;
+    }
+    ++Recorded::count;
+    g.device().set_recorded(&View3D::run_recorded);
+    return true;
+}
+
+bool View3D::draw_behind() {
+    later_ = gxm::recorder().threads() > 0;
+    return later_;
+}
+
+void View3D::finish() {
+    if (!later_) return;
+    later_ = false;
+    gpu3d().device().run_recorded();
+    if (later_overlay_ && !later_overlay_->empty()) submit_2d(later_renderer_, *later_overlay_);
+    later_overlay_ = nullptr, later_renderer_ = nullptr;
+}
+
 // The scene into `target` (w x h of it): cleared to opt.clear, the early items, then the late ones. (Depth and stencil
 // start from the target's background values: the far plane, 0.)
 bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
@@ -154,7 +320,11 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
         const char* e = std::getenv("GT3R_GXM_GUARD");
         return !e || *e != '0';
     }();
+    // Recorded behind (record_scene): a view's picture only when it goes to the display under draw_behind (into a target
+    // it is composited at once, which would wait for it), the other scenes whenever they can be.
+    const bool behind = guard ? display && later_ : true;
     guard = guard && guard_wanted && !g.intent();
+    if (!guard && behind && record_scene(target, w, h, -1, view, proj, eye, items, opt, nullptr, display, offscreen_w_ == 0)) return true;
     // `display`: in the display buffer's own scene, over what the 2D renderer drew there and under what it draws next.
     if (display) {
         if (!g.begin_display_scene(w, h)) return false;
@@ -217,7 +387,8 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
         used_w_ = pw, used_h_ = ph;
         on_display_ = true;
         composed_ = {};
-        if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
+        if (later_) later_overlay_ = opt.overlay, later_renderer_ = renderer; // (finish)
+        else if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
         return;
     }
     if (!ensure_target(renderer, pw, ph)) return;
@@ -234,7 +405,8 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     }
     // The screen overlay (the glare, lamp glows, a mod course's weather) laid over the composited view with the 2D
     // renderer, under the HUD: the desktop draws it into the scene, under the post grade (none here).
-    if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
+    if (later_) later_overlay_ = opt.overlay, later_renderer_ = renderer; // (finish)
+    else if (opt.overlay && !opt.overlay->empty()) submit_2d(renderer, *opt.overlay);
 }
 
 bool View3D::draw_to(SDL_GPUTexture* target, int w, int h, const Mat4& view, const Mat4& proj, const Vec3& eye,
@@ -293,6 +465,7 @@ bool View3D::ensure_cube(int size) {
 // As the desktop's (view3d.cpp): the six faces' scenes, each into its face of the cube.
 SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawItem>& items, const DrawOptions& opt, int size,
                                         unsigned faces) {
+    gpu3d().device().run_recorded(); // (the faces recorded before read cube_placed_ and draw into the cube)
     if (!ensure_cube(size)) return nullptr;
     const Uint64 t0 = SDL_GetTicksNS();
     struct Timed {
@@ -335,15 +508,25 @@ SDL_GPUTexture* View3D::render_env_cube(const Vec3& pos, const std::vector<DrawI
         return e && *e ? unsigned(std::strtoul(e, nullptr, 0)) & 0x3Fu : 0x3Fu;
     }();
     faces &= face_mask;
+    // With recording threads the faces are recorded behind (record_scene), from a copy of the items the caller may change
+    // before they are run.
+    const std::vector<DrawItem>* face_items = &items;
+    if (gxm::recorder().threads() && opt.wire == WireMode::Off && faces) {
+        cube_items_.assign(items.begin(), items.end());
+        for (PrePlaced& p : cube_placed_) p.item = cube_items_.data() + (p.item - items.data());
+        face_items = &cube_items_;
+    }
     for (int f = 0; f < 6; ++f) {
         if (!(faces & (1u << f))) continue;
+        if (record_scene(cube_, size, size, f, look_at(pos, pos + kDir[f], kUp[f]), proj, pos, *face_items, o, &cube_placed_, false, false))
+            continue;
         g.begin_scene(cube_, size, size, f);
         g.renderer2d().fill_scene({opt.clear[0], opt.clear[1], opt.clear[2], 1.0f});
         sceGxmSetFrontStencilRef(g.device().context(), 1);
         frame_alpha_written_ = false;
         spin_rects_.clear();
         spin_px_ = 0;
-        encode(nullptr, nullptr, look_at(pos, pos + kDir[f], kUp[f]), proj, pos, items, o, Items::All, &cube_placed_);
+        encode(nullptr, nullptr, look_at(pos, pos + kDir[f], kUp[f]), proj, pos, *face_items, o, Items::All, &cube_placed_);
         g.end_scene();
     }
     stats_ = keep;
