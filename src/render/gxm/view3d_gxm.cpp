@@ -315,15 +315,11 @@ bool View3D::scene_gxm(SDL_GPUTexture* target, int w, int h, const Mat4& view, c
     // not the triangle's. Its near plane is the projection's, and the far plane is cut in every pixel without it
     // (model_v.cg). The intent programs interpolate with perspective, which is the same however a triangle is clipped: the
     // GPU clips, and the search for the pieces is not made. (GT3R_GXM_GUARD=0 through args.txt's --env: none with the
-    // exact programs either, to measure what the pieces cost.)
-    static const bool guard_wanted = [] {
-        const char* e = std::getenv("GT3R_GXM_GUARD");
-        return !e || *e != '0';
-    }();
+    // exact programs either, to measure what the pieces cost: Gpu3D::guard_band_on_cpu.)
     // Recorded behind (record_scene): a view's picture only when it goes to the display under draw_behind (into a target
     // it is composited at once, which would wait for it), the other scenes whenever they can be.
     const bool behind = guard ? display && later_ : true;
-    guard = guard && guard_wanted && !g.intent();
+    guard = guard && g.guard_band_on_cpu();
     if (!guard && behind && record_scene(target, w, h, -1, view, proj, eye, items, opt, nullptr, display, offscreen_w_ == 0)) return true;
     // `display`: in the display buffer's own scene, over what the 2D renderer drew there and under what it draws next.
     if (display) {

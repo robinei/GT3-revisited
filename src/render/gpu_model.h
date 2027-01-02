@@ -118,9 +118,24 @@ public:
         // Made by GpuModel with every change of `vertices` (fill_positions).
         std::vector<float> positions{};
         void fill_positions();
+        // The vertices there are: without `vertices` (drop_kept_vertices), as many as `positions` has.
+        size_t count() const { return vertices.empty() ? positions.size() / 3 : vertices.size(); }
+        // Vertex `i`'s position, of whichever is kept.
+        Vec3 position(size_t i) const {
+            if (vertices.empty()) {
+                const size_t n = positions.size() / 3;
+                return {positions[i], positions[n + i], positions[2 * n + i]};
+            }
+            const float* p = vertices[i].pos;
+            return {p[0], p[1], p[2]};
+        }
     };
     const Geometry* geometry() const { return keep_ ? &geometry_ : nullptr; }
     void keep_geometry() { keep_ = true; }
+    // Keeps only the positions and indices of the geometry, for a model whose buffers do not change (a course's scenery
+    // once its occluder has read the rest), where no guard band is clipped on the CPU (the PlayStation Vita's intent
+    // programs leave it to the GPU); elsewhere nothing. Not undone.
+    void drop_kept_vertices();
     // Whether the alpha-tested primitives' lowest texel alpha (MeshInfo::primitive_tex_min_alpha) is also sought among
     // the texels their own triangles read, and the triangles that reach no hole drawn as a primitive of their own
     // (gpu_model_internal's tighten_primitive_tex_min_alphas): on the PS Vita, where a draw that may discard loses the

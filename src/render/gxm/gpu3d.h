@@ -161,6 +161,9 @@ public:
     // those that reproduce its arithmetic: on unless GT3R_GXM_EXACT=1 (through args.txt's --env), for the stages that have
     // them (make_pipeline). With them View3D leaves the guard band's clipping to the GPU (render/gxm/view3d_gxm.cpp).
     bool intent() const { return intent_; }
+    // Whether View3D clips a view's guard-band items on the CPU (find_clipped, from the models' kept vertices): with the
+    // exact programs, unless GT3R_GXM_GUARD=0 (through args.txt's --env: to measure what the pieces cost).
+    bool guard_band_on_cpu() const;
     // Mip levels blended (trilinear) unless GT3R_GXM_TRILINEAR=0: the nearest level then, to measure what the blend costs.
     bool trilinear() const { return trilinear_; }
 

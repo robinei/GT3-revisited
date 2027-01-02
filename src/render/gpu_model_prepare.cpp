@@ -3,6 +3,9 @@
 
 #include "base/log.h"
 #include "base/texel_hash.h"
+#if defined(__vita__)
+#include "render/gxm/gpu3d.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -443,7 +446,7 @@ GpuModel::Prepared GpuModel::prepare(BlockFormat format, const scene::Model& mod
         } else {
             for (size_t i = 0; i < p.indices.size(); ++i) p.indices16[i] = u16(p.indices[i]);
         }
-        p.indices = {};
+        std::vector<u32>().swap(p.indices); // (`= {}` would keep the room)
     } else if (!p.indices.empty()) {
         bake_indices(p.meshes, p.indices, p.indices);
     }
@@ -459,6 +462,14 @@ GpuModel::Prepared GpuModel::prepare(BlockFormat format, const scene::Model& mod
         p.levels[k] = prepare_texture(format, t.width, t.height, t.rgba.data(), hash, !t.no_mips && !t.nearest, t.coverage_ref);
     }
     return p;
+}
+
+void GpuModel::drop_kept_vertices() {
+    // (The guard band's pieces are made of the vertices: the desktop's always, the Vita's with its exact programs.)
+#if defined(__vita__)
+    if (!keep_ || gxm::gpu3d().guard_band_on_cpu() || geometry_.positions.size() != 3 * geometry_.vertices.size()) return;
+    std::vector<scene::Vertex>().swap(geometry_.vertices); // (`= {}` would keep the room)
+#endif
 }
 
 void GpuModel::Geometry::fill_positions() {

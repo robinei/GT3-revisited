@@ -84,6 +84,14 @@ void compact_vertices(const void* scene_vertices, size_t count, CompactVertex* o
     }
 }
 
+bool Gpu3D::guard_band_on_cpu() const {
+    static const bool wanted = [] {
+        const char* e = std::getenv("GT3R_GXM_GUARD");
+        return !e || *e != '0';
+    }();
+    return wanted && !intent_;
+}
+
 Gpu3D& gpu3d() {
     static Gpu3D g;
     return g;
