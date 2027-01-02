@@ -42,10 +42,19 @@ public:
     // What it draws goes to the context current_context() gives there (render/gxm/pass_encoder_gxm.h takes it). -1 when
     // the jobs are all taken (the caller then draws itself).
     int submit(Fn fn, void* arg, unsigned w, unsigned h);
+    // The jobs that can be given now (a scene in several lists asks before it gives any).
+    unsigned free_jobs() const { return workers_.empty() ? 0 : kMaxJobs - (submitted_ - executed_); }
     // Waits for the job and runs its list in the immediate context's open scene. Each job is run once, in its frame.
-    void execute(int job);
-    // Waits for the job without running its list (after a failed one: nothing to run).
-    void wait(int job);
+    // Several lists may be run in one scene, in the order their draws are to be made: each list sets all the state its
+    // draws need (record, and View3D::encode's own). `run` false: the list is not run (GT3R_GXM_SPLIT_RUN). `waited`:
+    // how long the main thread waited for the job here, and `ran` how long it took to run the list (us, added).
+    void execute(int job, bool run = true, uint64_t* waited = nullptr, uint64_t* ran = nullptr);
+    // Waits for the job and lets it go without running its list (a scene that could not be begun: nothing to run).
+    void discard(int job) { execute(job, false); }
+    // Waits for the job (it is still to be run or discarded); returns how long (us).
+    uint64_t wait(int job);
+    // GT3R_GXM_THREADS_LOG's count: the first lists logged.
+    uint32_t log_lists() const { return log_lists_; }
     // After the scene the job's list was run in has ended: a log line for the first lists (GT3R_GXM_THREADS_LOG=<n>
     // through args.txt's --env: each of the first n lists as recorded, run and ended; with GT3R_GXM_SERIAL=1 the scene's
     // end waits for the GPU, so the last line before a hang names the list the GPU did not finish).
@@ -57,6 +66,28 @@ public:
     static SceGxmContext* current_context();
     // The time the recording threads spent in jobs and the main thread waited for them, summed since the last call (us).
     void take_times(uint64_t& work_us, uint64_t& wait_us, uint32_t& jobs);
+
+    // What running the recorded scenes costs the main thread (View3D::run_recorded and finish fill these in; Gpu3D's
+    // "GPU threads" lines log and clear them): by kind of scene (0: into targets, 1: the view on the display), the time
+    // to begin the scene, to clear it, waiting for its lists, running them and ending it; the screen overlay's 2D after
+    // the view, and View3D::finish as a whole.
+    struct RunTimes {
+        uint64_t begin_us = 0, clear_us = 0, wait_us = 0, execute_us = 0, end_us = 0;
+        uint32_t scenes = 0, lists = 0;
+    };
+    // The view's scene in several lists (render/gxm/view3d_gxm.cpp: GT3R_GXM_SPLIT): by part, its recording time, how
+    // long after the scene was given it began, and its draw units; the frames it was split in.
+    struct SplitTimes {
+        static constexpr unsigned kMaxParts = 4;
+        uint64_t work_us[kMaxParts] = {}, start_us[kMaxParts] = {}, units[kMaxParts] = {};
+        uint32_t frames = 0, parts = 0;
+    };
+    struct MainTimes {
+        RunTimes run[2];
+        uint64_t overlay_us = 0, finish_us = 0;
+        uint32_t finishes = 0;
+        SplitTimes split;
+    } main_times; // (main thread)
 
 private:
     struct Job {

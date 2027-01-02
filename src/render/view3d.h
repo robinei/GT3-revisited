@@ -1002,11 +1002,36 @@ private:
                       bool display, bool keep_stats);
     static void record_job(void* arg);
     static void run_recorded();
+    static void split_done(Recorded& r);
+    // A scene recorded in several lists (the view on the display: GT3R_GXM_SPLIT). Each list's job runs the scene's
+    // encodes whole but for the draws: encode's draw units (a primitive with what it sets, a bucket, a quad, the wet
+    // road's composite) are counted from the scene's first, and only those in [part_lo_, part_hi_) are made. What
+    // encode decides never depends on a draw made, so every part counts the same units, and each list sets the state of
+    // its first draw as an encode's first draw does. part_on_: counting (a thread's view, in record_job).
+    bool part_on_ = false;
+    u32 part_lo_ = 0, part_hi_ = ~0u, part_next_ = 0;
+    bool part_unit() {
+        if (!part_on_) return true;
+        const u32 u = part_next_++;
+        return u >= part_lo_ && u < part_hi_;
+    }
+    bool part_past() const { return part_on_ && part_next_ >= part_hi_; } // (nothing more of this part to draw)
+    // The view's own account of its split scene: the units it had last (none: not yet counted) and each part's share of
+    // them, moved towards what would have ended the parts' recording together (run_recorded).
+    struct Split {
+        u32 total = 0;
+        float share[4] = {};
+        unsigned parts = 0;
+    } split_;
     std::vector<DrawItem> cube_items_; // render_env_cube's items while its faces are recorded (cube_placed_ points here)
     bool later_ = false;                         // draw_behind: the next draw's overlay waits for finish
     const ScreenBatch* later_overlay_ = nullptr; // (and the renderer it goes to)
     SDL_Renderer* later_renderer_ = nullptr;
     SDL_GPUTexture* cube_copy_ = nullptr; // the cube sampled in Vita3K (render/gxm/view3d_gxm.cpp)
+#else
+    // (The PS Vita's scenes in several lists: every draw unit is drawn elsewhere.)
+    static constexpr bool part_unit() { return true; }
+    static constexpr bool part_past() { return false; }
 #endif
     // Photo mode's running mean (DrawOptions::accumulate): accum_count_ pictures of
     // accum_w_ x accum_h_ in the corner of a target-sized texture.

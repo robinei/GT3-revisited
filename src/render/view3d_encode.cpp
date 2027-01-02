@@ -479,6 +479,16 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         PipelineKey key;
     } last_prim;
     bool prim_queued = false; // draw_prim_one drew its primitive (set there; the buckets ask)
+    // The depth slice the draws are in (the backdrop's runs, below: PassEncoder::depth_slices), set on the pass when the
+    // next draw unit is made: the viewport is the only state of the pass that outlasts a draw unit without belonging to
+    // one, so a part of a scene (View3D::part_unit: the PS Vita's scenes in several lists) sets it with its first unit.
+    int slice_now = view3d_internal::kBackdropSlices, slice_set = view3d_internal::kBackdropSlices;
+    // A draw unit: whether it is drawn (always, but in a part of a scene: those of the part alone).
+    auto draw_unit = [&] {
+        if (!part_unit()) return false;
+        if (slice_set != slice_now) flush(), enc.set_depth_slice(slice_now), slice_set = slice_now;
+        return true;
+    };
     auto draw_prim_one = [&](const Visible& v, const scene::Primitive& p, int half, u8 pre_flags = 0) {
         if (p.index_count == 0) return;
         if (wet_comp && v.item->wet_stencil) { // (the wet road over its mask alone: above)
@@ -486,6 +496,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             if (v.item->wet_stencil == 3) {
                 if (wet_done) return;
                 wet_done = true;
+                if (!draw_unit()) return; // (one unit: the mask's triangles again, between set_wet's two)
                 set_wet(true);
                 for (size_t k = 0; k < wet_prims.size(); ++k) wet_again(wet_prims[k]);
                 set_wet(false);
@@ -493,6 +504,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             }
             if (!wet_on) wet_prims.push_back({&v, &p, half, pre_flags});
         }
+        if (!wet_on && !draw_unit()) return; // (wet_on: within the composite's unit)
         const size_t pi = size_t(&p - v.mesh->primitives.data());
         const GpuModel* model = v.item->model;
         PipelineKey key;
@@ -1123,7 +1135,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // The alpha 1 (or 0 when `zero`, for transmission pictures) over the viewport, the colour untouched, with
     // PipelineKey::stencil `stencil` (2: the full bit set; 4: only where the cover bit is set).
     auto alpha_quad = [&](u8 stencil, bool zero = false) {
-        if (!ensure_quad()) return;
+        if (!ensure_quad() || !draw_unit()) return;
         PipelineKey key;
         key.cull = CullMode::None, key.depth_write = false;
         key.alpha = AlphaWrite::Only, key.stencil = stencil;
@@ -1213,7 +1225,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // its backdrop), the colour and alpha untouched.
     bool in_slice = false; // drawing the backdrop's runs in their own depth slices (below): no depth reset after them
     auto reset_depth = [&] {
-        if (in_slice || !quad_vb_ || !quad_ib_) return;
+        if (in_slice || !quad_vb_ || !quad_ib_ || !draw_unit()) return;
         PipelineKey key;
         key.cull = CullMode::None;
         key.depth_write = false;
@@ -1290,11 +1302,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         const size_t saved_run = run;
         int slice = 0;
         for (size_t k = slice_begin; k < slice_end; ++k) {
-            if (k == slice_begin || !same_run(k)) run = k, flush(), enc.set_depth_slice(slice++);
+            if (k == slice_begin || !same_run(k)) run = k, slice_now = slice++; // (set with its first draw: draw_unit)
             k = run_step(k);
         }
-        flush();
-        enc.set_depth_slice(PassEncoder::kBackdropSlices);
+        slice_now = PassEncoder::kBackdropSlices;
         run = saved_run, in_slice = false;
     };
     // Entry i of the list and what is drawn with it (the rest of its run, for a sorted run). Returns the last entry drawn.
@@ -1512,6 +1523,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                     for (size_t b = 0; b < bucket_list.size(); ++b) order.push_back(u64(bucket_list[b].key) << 32 | b);
                     std::sort(order.begin(), order.end());
                     for (const u64 o : order) {
+                        if (part_past()) break;
                         const Bucket& b = bucket_list[u32(o)];
                         const Visible& vb = vis[b.vis_i];
                         prim_queued = false;
@@ -1573,7 +1585,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                         });
                     }
                 }
-                for (const SortPrim& s : sorted) draw_prim_one(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], 0, s.flags);
+                for (const SortPrim& s : sorted) {
+                    if (part_past()) break;
+                    draw_prim_one(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], 0, s.flags);
+                }
                 if (!slices_drawn && run == slice_end) {
                     // (The lists are the run's own: the backdrop's runs use them too.)
                     std::vector<SortPrim> kept_sorted, kept_ordered;
@@ -1581,8 +1596,11 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                     draw_slices();
                     kept_sorted.swap(sorted), kept_ordered.swap(ordered);
                 }
-                for (const SortPrim& s : ordered) draw_prim(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], s.half);
-                for (size_t k = run; k <= run_end; ++k) draw_blended(vis[k]);
+                for (const SortPrim& s : ordered) {
+                    if (part_past()) break;
+                    draw_prim(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], s.half);
+                }
+                for (size_t k = run; k <= run_end && !part_past(); ++k) draw_blended(vis[k]);
                 if (vis[run_end].item->depth_reset) reset_depth();
                 return run_end;
             }
@@ -1599,7 +1617,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         }
         return i;
     };
-    for (size_t i = 0; i < vis.size(); ++i) {
+    for (size_t i = 0; i < vis.size() && !part_past(); ++i) {
         if (i >= slice_begin && i < slice_end) { // (drawn after the scenery's solid draws: draw_slices)
             if (!prepassed && i >= prepass_at) prepassed = true, depth_prepass();
             continue;
@@ -1619,7 +1637,10 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     if (opt.sort_blended)
         std::stable_sort(blended.begin(), blended.end(),
                          [](const Visible* a, const Visible* b) { return a->dist > b->dist; });
-    for (const Visible* v : blended) draw_blended(*v);
+    for (const Visible* v : blended) {
+        if (part_past()) break;
+        draw_blended(*v);
+    }
     // The glasses' coverage where nothing covers the picture (the frame alpha the reflections were weighed by
     // there: what is behind shows through the glass), then the cover pass: the alpha 1 (or 0 in transmission
     // pictures) where a car on the frame alpha covers the picture (PipelineKey::cover).
@@ -1628,6 +1649,8 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     if (covered) alpha_quad(4, opt.transmission);
     flush();
     if (wet_comp) set_wet(false);
+    // (The pass as it began, for what draws in it next: the late items' encode.)
+    if (slice_set != PassEncoder::kBackdropSlices) enc.set_depth_slice(PassEncoder::kBackdropSlices);
     // Wireframe.
     if (opt.wire != WireMode::Off)
         for (const Visible& v : vis) {

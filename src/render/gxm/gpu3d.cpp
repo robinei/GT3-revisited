@@ -902,6 +902,32 @@ void Gpu3D::log_counts(uint64_t frames) {
         recorder().take_times(work, wait, jobs);
         LOG_INFO("GPU threads: %u recording; a frame: %.1f lists, %.2f ms recording (all threads), the main thread waited %.2f ms",
                  recorder().threads(), double(jobs) / n, double(work) / 1e3 / n, double(wait) / 1e3 / n);
+        // What running the recorded scenes took of the main thread (View3D::run_recorded, finish): the parts of the
+        // race's "its finish" (the Frames line), the scenes into targets and the view on the display apart.
+        Recorder::MainTimes& m = recorder().main_times;
+        const auto ms = [&](uint64_t us) { return double(us) / 1e3 / n; };
+        const Recorder::RunTimes& o = m.run[0];
+        const Recorder::RunTimes& v = m.run[1];
+        LOG_INFO("GPU threads: the main thread's ms a frame running the lists: %.1f scenes into targets: begin %.2f, clear %.2f, waiting "
+                 "%.2f, run %.2f, end %.2f; the view on the display, %.1f lists: begin %.2f, clear %.2f, waiting %.2f, run %.2f, end %.2f; "
+                 "the overlay's 2D %.2f; the view's finish %.2f in all (%.1f a frame)%s",
+                 double(o.scenes) / n, ms(o.begin_us), ms(o.clear_us), ms(o.wait_us), ms(o.execute_us), ms(o.end_us), double(v.lists) / n,
+                 ms(v.begin_us), ms(v.clear_us), ms(v.wait_us), ms(v.execute_us), ms(v.end_us), ms(m.overlay_us), ms(m.finish_us),
+                 double(m.finishes) / n, device().serial() ? " (GT3R_GXM_SERIAL: a scene's end waits for the GPU)" : "");
+        if (const Recorder::SplitTimes& sp = m.split; sp.frames) {
+            // The view's scene in several lists (GT3R_GXM_SPLIT): each part's draw units, its recording time and how
+            // long after the scene was given it began, means over the pictures split.
+            std::string parts;
+            const double f = double(sp.frames);
+            for (unsigned k = 0; k < sp.parts; ++k) {
+                char text[96];
+                std::snprintf(text, sizeof text, "%s%.0f units in %.2f ms from %.2f", k ? ", " : "", double(sp.units[k]) / f,
+                              double(sp.work_us[k]) / 1e3 / f, double(sp.start_us[k]) / 1e3 / f);
+                parts += text;
+            }
+            LOG_INFO("GPU threads: the view's scene in %u lists in %.1f pictures a frame: %s", sp.parts, f / n, parts.c_str());
+        }
+        m = {};
     }
 }
 

@@ -136,25 +136,28 @@ int Recorder::submit(Fn fn, void* arg, unsigned w, unsigned h) {
     return index;
 }
 
-void Recorder::wait(int index) {
-    if (index < 0) return;
+uint64_t Recorder::wait(int index) {
+    if (index < 0) return 0;
     Job& job = jobs_[index];
+    if (job.state.load(std::memory_order_acquire) == 3) return 0;
+    const uint64_t t = now_us();
+    // (A short spin first: the list is usually nearly done when the main thread comes for it.)
+    for (int spin = 0; spin < 2000 && job.state.load(std::memory_order_acquire) != 3; ++spin) {}
     if (job.state.load(std::memory_order_acquire) != 3) {
-        const uint64_t t = now_us();
-        // (A short spin first: the list is usually nearly done when the main thread comes for it.)
-        for (int spin = 0; spin < 2000 && job.state.load(std::memory_order_acquire) != 3; ++spin) {}
-        if (job.state.load(std::memory_order_acquire) != 3) {
-            std::unique_lock<std::mutex> lock(m_);
-            done_.wait(lock, [&] { return job.state.load(std::memory_order_acquire) == 3; });
-        }
-        wait_us_ += now_us() - t;
+        std::unique_lock<std::mutex> lock(m_);
+        done_.wait(lock, [&] { return job.state.load(std::memory_order_acquire) == 3; });
     }
+    const uint64_t waited = now_us() - t;
+    wait_us_ += waited;
+    return waited;
 }
 
-void Recorder::execute(int index) {
+void Recorder::execute(int index, bool run, uint64_t* waited, uint64_t* ran) {
     if (index < 0) return;
-    wait(index);
+    const uint64_t w = wait(index);
+    if (waited) *waited += w;
     Job& job = jobs_[index];
+    if (!run) job.ok = false;
     // (Its memory is its frame's: never run in another, where the slice may have been started again.)
     if (job.ok && job.frame != device_->frame()) {
         job.ok = false;
@@ -168,7 +171,9 @@ void Recorder::execute(int index) {
                  job.ok ? "running" : "not run", static_cast<unsigned long long>(job.frame), job.w, job.h, unsigned(job.list.words[0]),
                  unsigned(job.list.words[1]), unsigned(job.chunks), unsigned(job.chunk_bytes / 1024));
     if (job.ok) {
+        const uint64_t t = ran ? now_us() : 0;
         const int r = sceGxmExecuteCommandList(device_->context(), &job.list);
+        if (ran) *ran += now_us() - t;
         if (r < 0) {
             static int warned = 0;
             if (warned++ < 4) LOG_WARN("gxm: sceGxmExecuteCommandList failed: 0x%08x", unsigned(r));

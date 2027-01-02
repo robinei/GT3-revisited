@@ -142,10 +142,62 @@ SDL_GPUTexture* View3D::placeholder_cube() {
 // main thread runs the lists in the order the scenes were asked for, each in its own scene, when anything next draws
 // (Device::run_recorded). The GPU sees what it would have seen. Not with the guard band (the exact programs): its pieces
 // are the view's own.
+//
+// The view on the display in several lists (GT3R_GXM_SPLIT=<n> through args.txt's --env: 2 by default, 0 or 1 for one list,
+// never more than there are recording threads): its scene is the longest to record by far, and the main thread waits for it. Each part is a job of its own,
+// on whichever recording thread takes it, and makes the draw units [lo, hi) of the scene (View3D::part_unit; encode's
+// account of what a unit is); the main thread runs the parts' lists one after another in the view's scene, so the GPU
+// sees the draws in the order one list had them. A part's list begins as an encode begins, with nothing taken as set,
+// and its memory is the frame's as any list's (render/gxm/recorder.h): the parts are given after the frame has begun and
+// run before it ends, each checked as a list of its own.
+//   The cuts come from the units the scene had in the view's last picture (none yet: one list, which counts them) and
+// the parts' shares, moved after each picture towards what would have ended the parts' recording at the same moment.
+// They decide only which list a draw is in: a scene with fewer units than a cut leaves the later lists empty, one
+// with more puts the rest in the last.
+//   GT3R_GXM_SPLIT_AT=<permille>: the first part's share fixed (the others share the rest evenly), to compare pictures.
+//   GT3R_GXM_SPLIT_RUN=<mask>: only these parts' lists are run (bit 0 the first), the others recorded and left out: with
+// GT3R_GXM_SERIAL=1 and GT3R_GXM_THREADS_LOG, a hang then names the part.
+
+namespace {
+constexpr unsigned kMaxParts = gxm::Recorder::SplitTimes::kMaxParts;
+constexpr u32 kSplitLeast = 128; // a scene with fewer units than this stays one list
+
+struct SplitOptions {
+    unsigned parts = 2;
+    int at = -1;          // GT3R_GXM_SPLIT_AT
+    unsigned run = ~0u;   // GT3R_GXM_SPLIT_RUN
+};
+const SplitOptions& split_options() {
+    static const SplitOptions o = [] {
+        SplitOptions v;
+        if (const char* e = std::getenv("GT3R_GXM_SPLIT"); e && *e) v.parts = unsigned(std::clamp(std::atoi(e), 1, int(kMaxParts)));
+        if (const char* e = std::getenv("GT3R_GXM_SPLIT_AT"); e && *e) v.at = std::clamp(std::atoi(e), 0, 1000);
+        if (const char* e = std::getenv("GT3R_GXM_SPLIT_RUN"); e && *e) v.run = unsigned(std::strtoul(e, nullptr, 0));
+        if (v.parts > 1)
+            LOG_INFO("gxm: the view's scene in %u lists (GT3R_GXM_SPLIT)%s%s", v.parts, v.at >= 0 ? ", the first part's share fixed (GT3R_GXM_SPLIT_AT)" : "",
+                     v.run != ~0u ? ", not every part run (GT3R_GXM_SPLIT_RUN)" : "");
+        return v;
+    }();
+    return o;
+}
+uint64_t now_us() { return SDL_GetTicksNS() / 1000; }
+} // namespace
 
 struct View3D::Recorded {
     View3D* from = nullptr;
-    int job = -1;
+    // The scene's lists: one, or the parts of a split scene, in the order they are run.
+    struct Part {
+        Recorded* scene = nullptr;
+        int job = -1;
+        u32 lo = 0, hi = ~0u; // its draw units
+        u32 units = 0;        // those it counted (the last part: the scene's)
+        uint64_t began_us = 0, took_us = 0;
+        DrawStats stats;
+        bool frame_alpha_written = false;
+    } part[kMaxParts];
+    unsigned parts = 1;
+    bool counted = false; // the units are counted (the view on the display, with GT3R_GXM_SPLIT)
+    uint64_t given_us = 0;
     SDL_GPUTexture* target = nullptr; // (null: the display's scene)
     int w = 0, h = 0, face = -1;
     gxm::Gpu3D::SceneKind kind = gxm::Gpu3D::kOtherTarget;
@@ -159,8 +211,6 @@ struct View3D::Recorded {
     DrawOptions own_opt;
     const std::vector<PrePlaced>* preplaced = nullptr; // (the cube's faces: from's cube_placed_, kept until run)
     int offscreen_w = 0, offscreen_h = 0;
-    DrawStats stats;
-    bool frame_alpha_written = false;
 
     static Recorded list[gxm::Recorder::kMaxJobs];
     static unsigned count;
@@ -179,8 +229,11 @@ View3D& thread_view(GpuContext& ctx) {
 
 // On a recording thread: the scene's draws, as scene_gxm and render_env_cube make them on the main thread.
 void View3D::record_job(void* arg) {
-    Recorded& r = *static_cast<Recorded*>(arg);
+    Recorded::Part& part = *static_cast<Recorded::Part*>(arg);
+    Recorded& r = *part.scene;
+    part.began_us = now_us();
     View3D& v = thread_view(r.from->ctx_);
+    v.part_on_ = r.counted, v.part_lo_ = part.lo, v.part_hi_ = part.hi, v.part_next_ = 0;
     v.placeholder_cube_ = r.from->placeholder_cube_, v.quad_vb_ = r.from->quad_vb_, v.quad_ib_ = r.from->quad_ib_;
     v.guard_on_ = false, v.hdr_active_ = false, v.osp_pass_ = 0, v.osp_rest_ = false, v.one_sample_pass_ = false;
     v.frame_alpha_written_ = false;
@@ -194,12 +247,45 @@ void View3D::record_job(void* arg) {
     } else {
         v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::Early);
         const DrawStats early = v.stats_;
-        v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::Late);
-        v.stats_.meshes_drawn += early.meshes_drawn, v.stats_.meshes_culled += early.meshes_culled;
-        v.stats_.draw_calls += early.draw_calls, v.stats_.triangles += early.triangles;
+        if (!v.part_past()) { // (a part that ends among the early items has nothing of the late ones)
+            v.encode(nullptr, nullptr, r.view, r.proj, r.eye, *r.items, *r.opt, Items::Late);
+            v.stats_.meshes_drawn += early.meshes_drawn, v.stats_.meshes_culled += early.meshes_culled;
+            v.stats_.draw_calls += early.draw_calls, v.stats_.triangles += early.triangles;
+        }
     }
-    r.stats = v.stats_;
-    r.frame_alpha_written = v.frame_alpha_written_;
+    part.stats = v.stats_;
+    part.frame_alpha_written = v.frame_alpha_written_;
+    part.units = v.part_next_;
+    v.part_on_ = false;
+    part.took_us = now_us() - part.began_us;
+}
+
+// After a split view's lists are run: the scene's units for its next picture's cuts, and the parts' shares moved towards
+// what would have ended their recording together. A part k began s_k after the scene was given and made its n_k units in
+// d_k: at its rate r_k = n_k / d_k, the parts end together at f = (T + sum r_k s_k) / sum r_k with n_k = r_k (f - s_k).
+void View3D::split_done(Recorded& r) {
+    Split& sp = r.from->split_;
+    const Recorded::Part& last = r.part[r.parts - 1];
+    sp.total = last.units;
+    gxm::Recorder::SplitTimes& st = gxm::recorder().main_times.split;
+    if (r.parts < 2) return;
+    ++st.frames, st.parts = r.parts;
+    double rate[kMaxParts], start[kMaxParts], sum_r = 0, sum_rs = 0;
+    bool known = last.units > 0;
+    for (unsigned k = 0; k < r.parts; ++k) {
+        const Recorded::Part& p = r.part[k];
+        const u32 n = std::min(p.hi, last.units) > p.lo ? std::min(p.hi, last.units) - p.lo : 0;
+        start[k] = p.began_us > r.given_us ? double(p.began_us - r.given_us) : 0.0;
+        st.work_us[k] += p.took_us, st.start_us[k] += uint64_t(start[k]), st.units[k] += n;
+        known = known && n > 0 && p.took_us > 0;
+        rate[k] = known ? double(n) / double(p.took_us) : 0.0;
+        sum_r += rate[k], sum_rs += rate[k] * start[k];
+    }
+    if (!known || split_options().at >= 0 || sp.parts != r.parts) return;
+    const double end = (double(last.units) + sum_rs) / sum_r;
+    double want[kMaxParts], sum = 0;
+    for (unsigned k = 0; k < r.parts; ++k) sum += want[k] = std::max(rate[k] * (end - start[k]), 0.05 * double(last.units));
+    for (unsigned k = 0; k < r.parts; ++k) sp.share[k] = 0.75f * sp.share[k] + 0.25f * float(want[k] / sum);
 }
 
 // On the main thread (Device::run_recorded): the recorded scenes, in order, each begun, cleared, its list run and ended.
@@ -211,17 +297,37 @@ void View3D::run_recorded() {
     for (unsigned i = 0; i < n; ++i) {
         Recorded& r = Recorded::list[i];
         g.set_scene_kind(r.kind);
+        gxm::Recorder& rec = gxm::recorder();
+        gxm::Recorder::RunTimes& times = rec.main_times.run[r.target ? 0 : 1];
+        const uint64_t t0 = now_us();
         const bool open = r.target ? (g.begin_scene(r.target, r.w, r.h, r.face), true) : g.begin_display_scene(r.w, r.h);
         if (open) {
+            const uint64_t t1 = now_us();
             g.renderer2d().fill_scene({r.clear[0], r.clear[1], r.clear[2], r.clear[3]});
-            gxm::recorder().execute(r.job);
+            const uint64_t t2 = now_us();
+            // (A split scene's lists one after another: the draws in the order one list had them.)
+            for (unsigned k = 0; k < r.parts; ++k)
+                rec.execute(r.part[k].job, r.parts < 2 || (split_options().run >> k & 1), &times.wait_us, &times.execute_us);
+            const uint64_t t3 = now_us();
             if (r.target) g.end_scene();
             else g.end_display_scene();
-            gxm::recorder().ended(r.job);
+            times.begin_us += t1 - t0, times.clear_us += t2 - t1, times.end_us += now_us() - t3;
+            ++times.scenes, times.lists += r.parts;
+            for (unsigned k = 0; k < r.parts; ++k) rec.ended(r.part[k].job);
         } else {
-            gxm::recorder().wait(r.job);
+            for (unsigned k = 0; k < r.parts; ++k) rec.discard(r.part[k].job);
         }
-        if (r.keep_stats) r.from->stats_ = r.stats, r.from->frame_alpha_written_ = r.frame_alpha_written;
+        // The scene's counts: the meshes as the last part found them (it runs the encodes whole), the draws every
+        // part's own.
+        const Recorded::Part& last = r.part[r.parts - 1];
+        DrawStats stats = last.stats;
+        bool frame_alpha_written = last.frame_alpha_written;
+        for (unsigned k = 0; k + 1 < r.parts; ++k) {
+            stats.draw_calls += r.part[k].stats.draw_calls, stats.triangles += r.part[k].stats.triangles;
+            frame_alpha_written = frame_alpha_written || r.part[k].frame_alpha_written;
+        }
+        if (r.keep_stats) r.from->stats_ = stats, r.from->frame_alpha_written_ = frame_alpha_written;
+        if (r.counted) split_done(r);
         r.from = nullptr, r.items = nullptr, r.opt = nullptr, r.preplaced = nullptr;
     }
     g.set_scene_kind(kind);
@@ -250,7 +356,25 @@ bool View3D::record_scene(SDL_GPUTexture* target, int w, int h, int face, const 
     // here, and until the frame has begun its slice of the ring is neither waited for nor started again
     // (Device::begin_frame, frame_alloc).
     g.begin_frame();
-    if (Recorded::count == gxm::Recorder::kMaxJobs) g.device().run_recorded(); // (all taken: those first)
+    // The view on the display in several lists (above): an opaque picture's scene (a picture over a transparent clear
+    // ends with a pass over what its draws covered, which no part alone knows).
+    const SplitOptions& so = split_options();
+    const bool counted = display && face < 0 && !preplaced && so.parts > 1 && opt.clear[3] >= 1.0f && !opt.transmission;
+    unsigned parts = 1;
+    if (counted) {
+        const unsigned wanted = std::min(so.parts, rec.threads());
+        if (split_.parts != wanted && wanted > 1) {
+            split_.parts = wanted;
+            for (unsigned k = 0; k < wanted; ++k) split_.share[k] = 1.0f / float(wanted);
+            if (so.at >= 0) {
+                split_.share[0] = float(so.at) / 1000.0f;
+                for (unsigned k = 1; k < wanted; ++k) split_.share[k] = (1.0f - split_.share[0]) / float(wanted - 1);
+            }
+        }
+        if (split_.total >= kSplitLeast) parts = std::min(so.parts, rec.threads()); // (no more lists than threads to record them)
+    }
+    if (Recorded::count == gxm::Recorder::kMaxJobs || rec.free_jobs() < parts) g.device().run_recorded(); // (all taken: those first)
+    if (rec.free_jobs() < parts) parts = 1;
     // What the recording thread's view borrows, made here.
     placeholder_cube();
     if (!ensure_quad()) return false;
@@ -277,10 +401,30 @@ bool View3D::record_scene(SDL_GPUTexture* target, int w, int h, int face, const 
     }
     r.preplaced = preplaced;
     r.offscreen_w = offscreen_w_, r.offscreen_h = offscreen_h_;
-    r.job = rec.submit(record_job, &r, unsigned(w), unsigned(h));
-    if (r.job < 0) {
-        r.from = nullptr;
-        return false;
+    r.parts = parts, r.counted = counted;
+    float share = 0;
+    for (unsigned k = 0; k < parts; ++k) {
+        Recorded::Part& p = r.part[k];
+        p = {};
+        p.scene = &r;
+        p.lo = k ? r.part[k - 1].hi : 0;
+        share += split_.share[k];
+        p.hi = k + 1 < parts ? std::max(p.lo, u32(std::lround(double(share) * double(split_.total)))) : ~0u;
+    }
+    r.given_us = now_us();
+    for (unsigned k = 0; k < parts; ++k) {
+        r.part[k].job = rec.submit(record_job, &r.part[k], unsigned(w), unsigned(h));
+        if (r.part[k].job < 0) { // (none to give: the parts given are let go, and the scene is drawn here)
+            for (unsigned j = 0; j < k; ++j) rec.discard(r.part[j].job);
+            r.from = nullptr;
+            return false;
+        }
+    }
+    if (parts > 1 && rec.log_lists()) {
+        static int logged = 0;
+        if (logged++ < 8)
+            LOG_INFO("gxm: the view's scene in %u lists: cuts at units %u, %u, %u of %u in its last picture", parts, unsigned(r.part[0].hi),
+                     parts > 2 ? unsigned(r.part[1].hi) : 0u, parts > 3 ? unsigned(r.part[2].hi) : 0u, unsigned(split_.total));
     }
     ++Recorded::count;
     g.device().set_recorded(&View3D::run_recorded);
@@ -295,9 +439,14 @@ bool View3D::draw_behind() {
 void View3D::finish() {
     if (!later_) return;
     later_ = false;
+    gxm::Recorder::MainTimes& times = gxm::recorder().main_times;
+    const uint64_t t0 = now_us();
     gpu3d().device().run_recorded();
+    const uint64_t t1 = now_us();
     if (later_overlay_ && !later_overlay_->empty()) submit_2d(later_renderer_, *later_overlay_);
     later_overlay_ = nullptr, later_renderer_ = nullptr;
+    const uint64_t t2 = now_us();
+    times.overlay_us += t2 - t1, times.finish_us += t2 - t0, ++times.finishes;
 }
 
 // The scene into `target` (w x h of it): cleared to opt.clear, the early items, then the late ones. (Depth and stencil

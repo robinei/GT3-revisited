@@ -130,6 +130,7 @@ public:
     const DeviceOptions& options() const { return options_; }
     SceGxmMultisampleMode multisample() const { return options_.msaa4x ? SCE_GXM_MULTISAMPLE_4X : SCE_GXM_MULTISAMPLE_NONE; }
     uint64_t frame() const { return frame_; }
+    bool serial() const { return serial_; } // GT3R_GXM_SERIAL
 
     // Where the CPU waited on the GPU or the display, summed over a period; end_frame logs a "GPU:" line every ten seconds.
     struct Timing {
