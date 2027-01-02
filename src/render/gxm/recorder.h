@@ -11,8 +11,7 @@
 // A list whose memory is not all of this frame's slice is not run.
 //
 // GT3R_GXM_THREADS=<n> (through args.txt's --env): n recording threads, 0 for none (every draw on the main thread, as
-// before); 0 by default until the device runs it (2 use the application's second and third cores). Compiles to
-// nothing elsewhere.
+// before); 2 by default, on the application's second and third cores. Compiles to nothing elsewhere.
 #if defined(__vita__)
 #include <psp2/gxm.h>
 

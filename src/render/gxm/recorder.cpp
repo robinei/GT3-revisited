@@ -45,7 +45,7 @@ void* chunk(void* data, SceSize wanted, SceSize* size) {
 
 unsigned wanted_threads() {
     const char* e = std::getenv("GT3R_GXM_THREADS");
-    if (!e || !*e) return 0; // off until it runs on the device (it froze one at the first race frame)
+    if (!e || !*e) return Recorder::kMaxThreads;
     return unsigned(std::clamp(std::atoi(e), 0, int(Recorder::kMaxThreads)));
 }
 
