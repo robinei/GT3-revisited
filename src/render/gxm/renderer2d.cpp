@@ -811,6 +811,15 @@ SDL_Surface* Renderer2D::read_pixels(const SDL_Rect* rect) {
     for (int y = 0; y < r.h; ++y)
         std::memcpy(static_cast<uint8_t*>(out->pixels) + size_t(y) * unsigned(out->pitch), base + size_t(r.y + y) * stride + size_t(r.x) * 4,
                     size_t(r.w) * 4);
+    // The display's buffer is opaque whatever its alpha bytes hold (the display does not read them): a 3D picture drawn
+    // straight into its scene (Gpu3D::begin_display_scene) leaves the scene's own alpha there (a texel's reflectivity, the
+    // frame alpha), which a saved shot would carry as transparency. A target texture's alpha is its own.
+    if (!target_) {
+        for (int y = 0; y < r.h; ++y) {
+            uint8_t* row = static_cast<uint8_t*>(out->pixels) + size_t(y) * unsigned(out->pitch);
+            for (int x = 0; x < r.w; ++x) row[size_t(x) * 4 + 3] = 255;
+        }
+    }
     return out;
 }
 
