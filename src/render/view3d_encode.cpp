@@ -309,6 +309,8 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // (set_wet around them: the encoder's program, its fragment block and samplers set anew on either side). Where the
     // mask did not draw, the frame alpha is then what the scenery left, not nothing, and on the mask nothing, not its
     // weight: no pass after the composite reads it before writing it.
+    //   Why: the two screen quads are a blended screen each and the composite's texture reads on a tiler; on the device
+    // about 1-2 ms of paris_rally's main view (18.2-20.7 against 20.4-21.4 ms; docs/VITA.md).
     const DrawItem* wet_comp = nullptr;
     struct WetPrim {
         const Visible* v;
@@ -1273,6 +1275,8 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // a solid draw of the scenery covers what is behind it whichever of the two is drawn first, and each run still lies
     // behind whatever follows it. Where the scenery covers the sky, a tiler then shades neither the sky's pixels (which
     // a blended layer over them or the reset otherwise forces it to) nor its blended layers'.
+    //   Why: paris_rally's main view shaded 5.5-7 screens of pixels for the one shown, the sky dome whole under its clouds
+    // and the reset; on the device this took the view from 20.4-21.4 to 17.3-18.4 ms of GPU time (docs/VITA.md).
     // [slice_begin, slice_end): those runs' entries (none: as the list has them).
     size_t slice_begin = 0, slice_end = 0;
     bool slices_drawn = true;

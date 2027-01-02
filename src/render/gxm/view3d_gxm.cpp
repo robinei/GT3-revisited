@@ -157,6 +157,9 @@ SDL_GPUTexture* View3D::placeholder_cube() {
 //   GT3R_GXM_SPLIT_AT=<permille>: the first part's share fixed (the others share the rest evenly), to compare pictures.
 //   GT3R_GXM_SPLIT_RUN=<mask>: only these parts' lists are run (bit 0 the first), the others recorded and left out: with
 // GT3R_GXM_SERIAL=1 and GT3R_GXM_THREADS_LOG, a hang then names the part.
+//   Why: recorded whole, the view kept the main thread waiting 9.7 ms a frame on paris_rally; in two lists 5.0 ms, the
+// frame's work 29.6 -> 24.0 ms (tsukuba 17.0 -> 14.3). What each list repeats of the encode (visibility, sorts) is about
+// 6% of it. The main thread making a part itself was tried and lost (it reaches the view too late; docs/VITA.md).
 
 namespace {
 constexpr unsigned kMaxParts = gxm::Recorder::SplitTimes::kMaxParts;

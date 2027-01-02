@@ -12,6 +12,8 @@
 //
 // GT3R_GXM_THREADS=<n> (through args.txt's --env): n recording threads, 0 for none (every draw on the main thread, as
 // before); 2 by default, on the application's second and third cores. Compiles to nothing elsewhere.
+//   Why: recording (the draws' state, uniforms and words) is most of a frame's CPU time in a race, and the Vita's one
+// core runs it at some 444 MHz: on the device paris_rally went from 25-33 to 32-41 fps with the threads (docs/VITA.md).
 #if defined(__vita__)
 #include <psp2/gxm.h>
 

@@ -466,6 +466,9 @@ GpuModel::Prepared GpuModel::prepare(BlockFormat format, const scene::Model& mod
 
 void GpuModel::drop_kept_vertices() {
     // (The guard band's pieces are made of the vertices: the desktop's always, the Vita's with its exact programs.)
+    // Why: the Vita has some 272 MiB for the game; a course's kept vertices are a copy only the guard band reads (a fifth
+    // of the scenery's memory), and paris_rally hung loading near the limit (244-255 MiB taken) before they and the rest
+    // of that work took it to 233 (docs/VITA.md, memory on the device).
 #if defined(__vita__)
     if (!keep_ || gxm::gpu3d().guard_band_on_cpu() || geometry_.positions.size() != 3 * geometry_.vertices.size()) return;
     std::vector<scene::Vertex>().swap(geometry_.vertices); // (`= {}` would keep the room)

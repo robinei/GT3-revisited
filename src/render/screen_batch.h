@@ -78,6 +78,9 @@ void submit_2d(SDL_Renderer* r, const ScreenBatch& b);
 // changed under. False when `b` cannot be made ready (another renderer's, no frame memory): submit_2d draws it. The
 // renderer's target and view are the same for both. GT3R_GXM_OVERLAY_READY through args.txt's --env, to compare: 0 never
 // ready (submit_2d), 2 the GPU clips at the screen's edges (less work here; cut triangles' colours differ in rounding).
+//   Why: the race's glows (some 4,000 vertices drawn twice) took the main thread 8-9 ms through SDL_RenderGeometry (a
+// copy to SDL_Vertex, the indices doubled, a bounds pass per triangle), after the view's lists; made ready while it
+// waits for them, the view's finish went from 16.8 to 9.3 ms on paris_rally (docs/VITA.md).
 bool prepare_2d(SDL_Renderer* r, const ScreenBatch& b);
 void submit_prepared_2d(SDL_Renderer* r);
 #endif
