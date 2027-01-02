@@ -31,6 +31,9 @@ struct Texture2D {
     SDL_Texture pub{};
     SDL_TextureAccess access = SDL_TEXTUREACCESS_STATIC;
     bool yuv = false;
+    // An RGBA texture not yet written: it reads as zeros, and is cleared only if it is drawn or partly updated first (a
+    // picture made and updated whole at once, the menus' way, is written once, not cleared and then written).
+    bool blank = false;
     Pool* pool = nullptr;
     uint8_t* data = nullptr;
     size_t bytes = 0;
@@ -166,6 +169,7 @@ private:
     void emit_clipped_triangle(const Point& a, const Point& b, const Point& c, const SDL_FRect& clip);
     void append(const Point* points, unsigned count, const uint16_t* indices, unsigned index_count);
     bool storage(Texture2D* t, bool keep_contents);
+    static void clear_blank(Texture2D* t);
     void prepare_update(Texture2D* t, bool whole);
     State texture_state(Texture2D* t, bool wrap_u, bool wrap_v, SDL_BlendMode blend) const;
     Point to_point(float x, float y, float u, float v, const SDL_FColor& c) const;

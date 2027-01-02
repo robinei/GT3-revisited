@@ -163,7 +163,7 @@ bool Renderer2D::storage(Texture2D* t, bool keep_contents) {
         return false;
     }
     if (t->data) {
-        if (keep_contents) std::memcpy(p, t->data, t->bytes);
+        if (keep_contents && !t->blank) std::memcpy(p, t->data, t->bytes);
         device_.release_later(*t->pool, t->data);
     }
     t->pool = pool;
@@ -211,8 +211,10 @@ Texture2D* Renderer2D::create_texture(SDL_PixelFormat format, SDL_TextureAccess 
     if (yuv) { // black
         std::memset(t->data, 16, size_t(t->stride) * unsigned(h));
         std::memset(t->data + size_t(t->stride) * unsigned(h), 128, t->bytes - size_t(t->stride) * unsigned(h));
-    } else {
+    } else if (access == SDL_TEXTUREACCESS_TARGET) {
         std::memset(t->data, 0, t->bytes);
+    } else {
+        t->blank = true; // (cleared when first drawn or partly updated: clear_blank)
     }
     t->blend = SDL_ISPIXELFORMAT_ALPHA(format) ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE;
     if (access == SDL_TEXTUREACCESS_TARGET) {
@@ -297,6 +299,12 @@ void Renderer2D::destroy_texture(Texture2D* t) {
     free_.push_back(t);
 }
 
+void Renderer2D::clear_blank(Texture2D* t) {
+    if (!t->blank) return;
+    std::memset(t->data, 0, t->bytes);
+    t->blank = false;
+}
+
 // Before the CPU writes a texture: a draw not yet sent that uses it is sent first, and if the GPU may still read it, it
 // moves to new memory (copying what the update leaves untouched) and the old is freed once the GPU is done.
 void Renderer2D::prepare_update(Texture2D* t, bool whole) {
@@ -315,7 +323,10 @@ bool Renderer2D::update_texture(Texture2D* t, const SDL_Rect* rect, const void* 
         const uint8_t* v = u + size_t(uv_pitch) * unsigned((r.h + 1) / 2);
         return update_yuv(t, &r, y, pitch, u, uv_pitch, v, uv_pitch);
     }
-    prepare_update(t, r.w == t->pub.w && r.h == t->pub.h);
+    const bool whole = r.w == t->pub.w && r.h == t->pub.h;
+    prepare_update(t, whole);
+    if (whole) t->blank = false;
+    else clear_blank(t);
     const size_t row = size_t(r.w) * 4;
     device_.timing().texture_bytes += row * unsigned(r.h);
     const auto* src = static_cast<const uint8_t*>(pixels);
@@ -679,6 +690,7 @@ void Renderer2D::lines(const SDL_FPoint* points, int count) {
 }
 
 void Renderer2D::texture(Texture2D* t, const SDL_FRect* src, const SDL_FRect* dst, double angle, const SDL_FPoint* center, SDL_FlipMode flip) {
+    clear_blank(t);
     SDL_FRect s{0, 0, float(t->pub.w), float(t->pub.h)};
     if (src && !SDL_GetRectIntersectionFloat(src, &s, &s)) return;
     SDL_FRect d;
@@ -716,6 +728,7 @@ void Renderer2D::texture(Texture2D* t, const SDL_FRect* src, const SDL_FRect* ds
 
 void Renderer2D::geometry(Texture2D* t, const SDL_Vertex* vertices, int vertex_count, const int* indices, int index_count) {
     if (vertex_count < 3) return;
+    if (t) clear_blank(t);
     State s;
     if (t) {
         // SDL's address modes: auto wraps only if a coordinate leaves [0, 1]; textures not a power of two clamp.
