@@ -29,6 +29,21 @@ std::array<float, 2> OcclusionHistory::shift(int ahead) const {
     return {float(s[0]) / 16.0f, float(s[1]) / 16.0f};
 }
 
+void OcclusionHistory::look_order(const void* key, int car, float open, int (&order)[kCycle - 1]) const {
+    int n = 0;
+    const auto it = sparse() ? lights_.find({key, car}) : lights_.end();
+    bool first[kCycle] = {};
+    if (it != lights_.end()) {
+        // This frame's result is at (count - 1) % kCycle; grid i's (frame_ + i's, the same as frame_ + i - kCycle's) at
+        // (count - 1 + i) % kCycle, once the light has been in the test that long.
+        const Entry& e = it->second;
+        for (int i = 1; i < kCycle; ++i)
+            if (e.count > kCycle - i && e.open[(e.count - 1 + i) % kCycle] != open) order[n++] = i, first[i] = true;
+    }
+    for (int i = 1; i < kCycle; ++i)
+        if (!first[i]) order[n++] = i;
+}
+
 float OcclusionHistory::add(const void* key, float open, int car) {
     Entry& e = lights_[{key, car}];
     if (e.count > 0 && e.seen + 1 != frame_) e.count = 0; // out of the test since: starts over

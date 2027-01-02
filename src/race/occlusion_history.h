@@ -48,7 +48,9 @@ public:
         const float open = grid(shift());
         const float mean = add(key, open, car);
         if (mean == open || (open != 0 && open != 1) || ahead_ >= kAhead * (kCycle - 1)) return mean;
-        for (int i = 1; i < kCycle; ++i) {
+        int order[kCycle - 1];
+        look_order(key, car, open, order);
+        for (int i : order) {
             ++ahead_;
             if (grid(shift(i)) != open) return mean;
         }
@@ -57,6 +59,10 @@ public:
     }
 
 private:
+    // The other grids' order for test's look: 1 .. kCycle - 1; with sparse(), first those whose result a cycle ago was not
+    // `open` (the same ray then, where a light at rest still differs: one look is then enough, not a run of them until one
+    // differs). Any order gives test the same answer; only the looks it takes, which are spared for other lights, change.
+    void look_order(const void* key, int car, float open, int (&order)[kCycle - 1]) const;
     struct Entry {
         float open[kCycle] = {};
         int count = 0;

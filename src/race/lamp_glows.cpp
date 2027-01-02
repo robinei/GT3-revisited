@@ -98,44 +98,63 @@ float directional_power(float d, int n) {
     return D;
 }
 
-// The mesh's triangles with each vertex at the view-space point pos(v) (x, y, depth in front),
-// colored by Flare::gs_color at `depth`, added twice (Cs As / 128: twice Cs As / 255).
+// Flare::reciprocal_projection.
+#if defined(__vita__)
+bool g_reciprocal = true;
+#else
+bool g_reciprocal = false;
+#endif
+
+// The packed mesh's triangles with each vertex at the view-space point pos(v) (x, y, depth in front), colored by
+// Flare::gs_color at `depth`, added twice (Cs As / 128: twice Cs As / 255).
 template <class Pos>
-void add_projected(const Flare::Mesh& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
+void add_projected(const Flare::Packed& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
                    const std::array<float, 3>& col, float vis, float depth, const Pos& pos) {
-    render::ScreenBatch::Vertex sv_stack[64];
-    u32 idx_stack[128];
-    std::vector<render::ScreenBatch::Vertex> sv_heap;
-    std::vector<u32> idx_heap;
-    const size_t nv = m.verts.size(), ni = m.tris.size();
-    render::ScreenBatch::Vertex* verts = nv <= 64 ? sv_stack : (sv_heap.resize(nv), sv_heap.data());
-    u32* idx = ni <= 128 ? idx_stack : (idx_heap.resize(ni), idx_heap.data());
-    // Flare::gs_color for every vertex, its floors as truncations (the same for factors that are not negative: the
-    // usual case; others take gs_color itself) and byte / 255 from a table.
+    const size_t nv = m.verts.size(), nc = m.colors.size();
+    render::ScreenBatch::Vertex* const out = b.add_unfilled(nullptr, nv, m.idx.data(), m.idx.size(), 2);
+    if (!out) return;
+    // Flare::gs_color for every distinct vertex color, its floors as truncations (the same for factors that are not
+    // negative: the usual case; others take gs_color itself) and byte / 255 from a table.
     static const std::array<float, 256> unit = [] {
         std::array<float, 256> t{};
         for (int i = 0; i < 256; ++i) t[size_t(i)] = float(i) / 255.0f;
         return t;
     }();
+    float rgba_stack[16][4];
+    std::vector<std::array<float, 4>> rgba_heap;
+    float(*rgba)[4] = nc <= 16 ? rgba_stack : (rgba_heap.resize(nc), reinterpret_cast<float(*)[4]>(rgba_heap.data()));
     const bool plain = col[0] >= 0 && col[1] >= 0 && col[2] >= 0 && vis == vis;
     const float q = plain ? std::floor(std::clamp(vis, 0.0f, 1.0f) * 255.0f) / 255.0f : 0.0f;
     const float factor[4] = {col[0], col[1], col[2], q};
-    for (size_t k = 0; k < nv; ++k) {
-        const Flare::Vertex& v = m.verts[k];
-        const std::array<float, 3> p = pos(v);
-        render::ScreenBatch::Vertex& sv = verts[k];
-        sv.x = fr.screen_x(p[0], p[2], rect.x, rect.w), sv.y = fr.screen_y(p[1], p[2], rect.y, rect.h);
-        sv.u = 0, sv.v = 0;
+    for (size_t c = 0; c < nc; ++c) {
+        const std::array<u8, 4>& v = m.colors[c];
         if (plain) {
-            for (int i = 0; i < 4; ++i) sv.rgba[i] = unit[u8(int(std::min(255.0f, float(v.rgba[size_t(i)]) * factor[i])))];
+            for (int i = 0; i < 4; ++i) rgba[c][i] = unit[u8(int(std::min(255.0f, float(v[size_t(i)]) * factor[i])))];
         } else {
-            const std::array<u8, 4> c = Flare::gs_color(v, col, vis);
-            for (int i = 0; i < 4; ++i) sv.rgba[i] = unit[c[size_t(i)]];
+            Flare::Vertex fv;
+            std::memcpy(fv.rgba, v.data(), 4);
+            const std::array<u8, 4> g = Flare::gs_color(fv, col, vis);
+            for (int i = 0; i < 4; ++i) rgba[c][i] = unit[g[size_t(i)]];
         }
+    }
+    // The view-space point to the screen as Frustum::screen_x and screen_y; with reciprocal_projection by one division a
+    // depth (a flare's vertices lie at one or two) and multiplications.
+    const float kx = rect.w / (fr.right - fr.left), ky = rect.h / (fr.up - fr.down);
+    float last_z = 0, inv_z = 0;
+    for (size_t k = 0; k < nv; ++k) {
+        const std::array<float, 3> p = pos(m.verts[k]);
+        render::ScreenBatch::Vertex& sv = out[k];
+        if (g_reciprocal) {
+            if (k == 0 || p[2] != last_z) last_z = p[2], inv_z = 1.0f / p[2];
+            sv.x = rect.x + (p[0] * inv_z - fr.left) * kx, sv.y = rect.y + (fr.up - p[1] * inv_z) * ky;
+        } else {
+            sv.x = fr.screen_x(p[0], p[2], rect.x, rect.w), sv.y = fr.screen_y(p[1], p[2], rect.y, rect.h);
+        }
+        const float* c = rgba[m.color_of[k]];
+        sv.rgba[0] = c[0], sv.rgba[1] = c[1], sv.rgba[2] = c[2], sv.rgba[3] = c[3];
+        sv.u = 0, sv.v = 0;
         sv.depth = depth;
     }
-    for (size_t k = 0; k < ni; ++k) idx[k] = u32(m.tris[k]);
-    b.add(nullptr, verts, nv, idx, ni, 2);
 }
 
 } // namespace
@@ -187,6 +206,40 @@ std::vector<Flare::Mesh> Flare::parse(ByteSpan f) {
     return out;
 }
 
+void Flare::load(ByteSpan flare) {
+    meshes_ = parse(flare);
+    packed_.clear();
+    for (const Mesh& m : meshes_) packed_.push_back(pack(m));
+}
+
+Flare::Packed Flare::pack(const Mesh& m) {
+    Packed p;
+    if (m.verts.empty()) return p;
+    const size_t nv = m.verts.size();
+    std::vector<u32> slot(nv);
+    const auto same = [](const Vertex& a, const Vertex& b) { return std::memcmp(&a, &b, sizeof(Vertex)) == 0; };
+    static_assert(sizeof(Vertex) == 16, "Flare::Vertex: no padding (compared whole)");
+    for (size_t i = 0; i < nv; ++i) {
+        const Vertex& v = m.verts[i];
+        size_t k = 0;
+        while (k < p.verts.size() && !same(p.verts[k], v)) ++k;
+        if (k == p.verts.size()) {
+            p.verts.push_back(v);
+            size_t c = 0;
+            const std::array<u8, 4> rgba{v.rgba[0], v.rgba[1], v.rgba[2], v.rgba[3]};
+            while (c < p.colors.size() && p.colors[c] != rgba) ++c;
+            if (c == p.colors.size()) p.colors.push_back(rgba);
+            p.color_of.push_back(u16(c));
+        }
+        slot[i] = u32(k);
+    }
+    if (p.colors.size() > 65536) return Packed{}; // (no mesh of 64k colours: a flare's are a handful)
+    // ScreenBatch::add's triangles: whole ones, each index at most the last vertex.
+    for (size_t i = 0; i + 2 < m.tris.size(); i += 3)
+        for (size_t k = 0; k < 3; ++k) p.idx.push_back(slot[std::min(size_t(u32(m.tris[i + k])), nv - 1)]);
+    return p;
+}
+
 std::array<u8, 4> Flare::gs_color(const Vertex& v, const std::array<float, 3>& col, float vis) {
     const float q = std::floor(std::clamp(vis, 0.0f, 1.0f) * 255.0f) / 255.0f;
     return {u8(std::floor(std::min(255.0f, float(v.rgba[0]) * col[0]))),
@@ -195,14 +248,14 @@ std::array<u8, 4> Flare::gs_color(const Vertex& v, const std::array<float, 3>& c
             u8(std::floor(std::min(255.0f, float(v.rgba[3]) * q)))};
 }
 
-void Flare::add_mesh(const Mesh& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect, float x,
+void Flare::add_mesh(const Packed& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect, float x,
                      float y, float d, float sx, float sy, const std::array<float, 3>& col, float vis, float depth) {
     add_projected(m, b, fr, rect, col, vis, depth, [&](const Vertex& v) {
         return std::array<float, 3>{x + v.x * sx, y + v.y * sy, d - v.z * sx};
     });
 }
 
-void Flare::add_mesh(const Mesh& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect, float x,
+void Flare::add_mesh(const Packed& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect, float x,
                      float y, float d, const std::array<float, 4>& mat, const std::array<float, 3>& col, float vis,
                      float depth) {
     add_projected(m, b, fr, rect, col, vis, depth, [&](const Vertex& v) {
@@ -212,7 +265,7 @@ void Flare::add_mesh(const Mesh& m, render::ScreenBatch& b, const render::Frustu
 
 void Flare::add(render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect, float x, float y, float d,
                 float s, const std::array<float, 3>& col, float vis) const {
-    for (const Mesh& m : meshes_) add_mesh(m, b, fr, rect, x, y, d, s, s, col, vis);
+    for (const Packed& m : packed_) add_mesh(m, b, fr, rect, x, y, d, s, s, col, vis);
 }
 
 const Flare::Mesh& Flare::disc_mesh() {
@@ -238,6 +291,14 @@ const Flare::Mesh& Flare::disc_mesh() {
     }();
     return mesh;
 }
+
+const Flare::Packed& Flare::disc_packed() {
+    static const Packed packed = pack(disc_mesh());
+    return packed;
+}
+
+void Flare::set_reciprocal_projection(bool on) { g_reciprocal = on; }
+bool Flare::reciprocal_projection() { return g_reciprocal; }
 
 // --- Course lamps -------------------------------------------------------------------
 
@@ -286,8 +347,9 @@ void LampGlows::load(SDL_Renderer* r, render::GpuContext* gpu, ByteSpan g, ByteS
     vis_ = course::Visibility::parse(vls0);
     flare_.load(flare);
     if (flare_.empty() && !glow_.valid()) make_sprite(glow_, r, gpu);
-    LOG_INFO("Lamp glows: %zu lamps in %zu lists, visibility lists %s, flare %s", count_, lists_.size(),
-             vis_.empty() ? "absent" : "on", flare_.empty() ? "missing" : "loaded");
+    LOG_INFO("Lamp glows: %zu lamps in %zu lists, visibility lists %s, flare %s (%zu of its %zu vertices distinct)", count_,
+             lists_.size(), vis_.empty() ? "absent" : "on", flare_.empty() ? "missing" : "loaded", flare_.distinct_vertices(),
+             flare_.vertices());
 }
 
 void LampGlows::collect_world_lamps(std::vector<WorldLamp>& out) const {
@@ -380,7 +442,7 @@ void LampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const render:
             float halo_r = ty.halo * fr.per_metre(zp, rect.h);
             if (halo_r > 0.5f && (proj || !blocked(eye, eye + (l.pos - eye) * (zp / z)))) {
                 const float c = ty.intensity * att * ty.halo_gain * 0.5f, f = zp / z;
-                Flare::add_mesh(Flare::disc_mesh(), b, fr, rect, k.v.x * f, k.v.y * f, zp, ty.halo, ty.halo,
+                Flare::add_mesh(Flare::disc_packed(), b, fr, rect, k.v.x * f, k.v.y * f, zp, ty.halo, ty.halo,
                                 {ty.rgb[0] * c, ty.rgb[1] * c, ty.rgb[2] * c}, 1.0f, proj ? clip_depth(*proj, zp) : 1.0f);
             }
         }
@@ -529,8 +591,8 @@ void CarLampGlows::add(render::ScreenBatch& b, const SDL_FRect& rect, const rend
             const float k = ty.halo_gain * 0.5f;
             const std::array<float, 3> hc{col[0] * k, col[1] * k, col[2] * k};
             const float depth = proj ? clip_depth(*proj, zp) : 1.0f;
-            if (bar) Flare::add_mesh(Flare::disc_mesh(), b, fr, rect, gv.x * f, gv.y * f, zp, turn, hc, 1.0f, depth);
-            else Flare::add_mesh(Flare::disc_mesh(), b, fr, rect, gv.x * f, gv.y * f, zp, hx, hy, hc, 1.0f, depth);
+            if (bar) Flare::add_mesh(Flare::disc_packed(), b, fr, rect, gv.x * f, gv.y * f, zp, turn, hc, 1.0f, depth);
+            else Flare::add_mesh(Flare::disc_packed(), b, fr, rect, gv.x * f, gv.y * f, zp, hx, hy, hc, 1.0f, depth);
         }
     };
     for (const Car& car : cars) {

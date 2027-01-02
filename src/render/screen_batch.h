@@ -59,6 +59,10 @@ struct ScreenBatch {
     // Triangles over `vertices` (three indices each, into `vertices`) with one texture.
     void add(const SpriteTexture* texture, const Vertex* vertices, size_t count, const u32* indices,
              size_t index_count, int passes = 1, BlendMode blend = BlendMode::Additive);
+    // As add(), the caller writing the `count` vertices into the space returned (default vertices until then), under
+    // `index_count` indices that are each below `count` (unchecked).
+    Vertex* add_unfilled(const SpriteTexture* texture, size_t count, const u32* indices, size_t index_count, int passes = 1,
+                         BlendMode blend = BlendMode::Additive);
     // A textured rectangle (texture coordinates 0..1) in one colour.
     void add_rect(const SpriteTexture* texture, const SDL_FRect& dst, const float rgba[4]);
 };

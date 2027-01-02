@@ -3037,6 +3037,15 @@ TEST(race_flare_disc_mesh) {
         CHECK(m.tris[size_t(6 * k)] == 4 * k && m.tris[size_t(6 * k + 5)] == 4 * k + 3);
     }
     CHECK(m.verts[27].x == 1.0f && m.verts[27].y == 0.0f); // rim 14 is rim 0, exactly
+    // Packed (what add_mesh draws): the same triangles over the same vertices, each distinct vertex once.
+    const race::Flare::Packed& p = race::Flare::disc_packed();
+    CHECK(p.verts.size() == 15 && p.idx.size() == m.tris.size() && p.color_of.size() == p.verts.size() && p.colors.size() == 2);
+    for (size_t k = 0; k < std::min(p.idx.size(), m.tris.size()); ++k) {
+        const race::Flare::Vertex& a = p.verts[p.idx[k]];
+        const race::Flare::Vertex& o = m.verts[size_t(m.tris[k])];
+        CHECK(std::memcmp(&a, &o, sizeof a) == 0);
+        CHECK(p.colors[p.color_of[p.idx[k]]] == (std::array<u8, 4>{o.rgba[0], o.rgba[1], o.rgba[2], o.rgba[3]}));
+    }
     const race::Flare::Vertex& c = m.verts[1];
     CHECK((race::Flare::gs_color(c, {2, 1, 0.017f}, 1) == std::array<u8, 4>{255, 255, 4, 255}));
     CHECK((race::Flare::gs_color(c, {0.5f, 0.5f, 0.5f}, 0) == std::array<u8, 4>{127, 127, 127, 0}));
@@ -3045,8 +3054,8 @@ TEST(race_flare_disc_mesh) {
     const render::Frustum fr = render::Frustum::symmetric(1.0f, 1.0f);
     race::Flare::add_mesh(m, b, fr, {0, 0, 100, 100}, 0, 0, 10, 1, 1, {1, 1, 1}, 1, 0.25f);
     race::Flare::add_mesh(m, b, fr, {0, 0, 100, 100}, 0, 0, 10, 1, 1, {1, 1, 1}, 1);
-    CHECK(b.verts.size() == 56);
-    for (size_t i = 0; i < b.verts.size(); ++i) CHECK(b.verts[i].depth == (i < 28 ? 0.25f : 1.0f));
+    CHECK(b.verts.size() == 30); // (each distinct vertex once: the centre and the 14 rim points)
+    for (size_t i = 0; i < b.verts.size(); ++i) CHECK(b.verts[i].depth == (i < 15 ? 0.25f : 1.0f));
     // Through a 2 x 2 matrix: a diagonal one as the scales; a turned one puts rim 0 along its first column.
     render::ScreenBatch s1, s2, s3;
     race::Flare::add_mesh(m, s1, fr, {0, 0, 100, 100}, 0.5f, -0.25f, 10, 2, 0.5f, {1, 1, 1}, 1);

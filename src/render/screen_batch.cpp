@@ -55,6 +55,27 @@ void ScreenBatch::add(const SpriteTexture* texture, const Vertex* vertices, size
     draws.push_back({texture, first, n, passes, blend});
 }
 
+ScreenBatch::Vertex* ScreenBatch::add_unfilled(const SpriteTexture* texture, size_t count, const u32* indices, size_t index_count,
+                                               int passes, BlendMode blend) {
+    if (!count || index_count < 3 || passes <= 0) return nullptr;
+    const u32 base = u32(verts.size()), first = u32(idx.size());
+    verts.resize(verts.size() + count);
+    const size_t n = index_count / 3 * 3;
+    idx.resize(idx.size() + n);
+    u32* out = idx.data() + first;
+    for (size_t i = 0; i < n; ++i) out[i] = base + indices[i];
+    Vertex* const v = verts.data() + base;
+    if (!draws.empty()) { // (as add's)
+        Draw& d = draws.back();
+        if (d.texture == texture && d.passes == passes && d.blend == blend && d.first + d.count == first) {
+            d.count += u32(n);
+            return v;
+        }
+    }
+    draws.push_back({texture, first, u32(n), passes, blend});
+    return v;
+}
+
 void ScreenBatch::add_rect(const SpriteTexture* texture, const SDL_FRect& dst, const float rgba[4]) {
     Vertex v[4];
     const float xs[4] = {dst.x, dst.x + dst.w, dst.x, dst.x + dst.w}, ys[4] = {dst.y, dst.y, dst.y + dst.h, dst.y + dst.h};

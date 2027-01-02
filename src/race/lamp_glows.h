@@ -49,10 +49,31 @@ public:
         std::vector<Vertex> verts;
         std::vector<int> tris; // three vertex indices each
     };
+    // A mesh as add_mesh draws it: its distinct vertices (a strip's vertices repeat in the next one) under the same
+    // triangles in the same order, and its distinct vertex colours (each vertex's entry in `colors`), which are coloured
+    // once each. The same picture as the mesh's own vertices, from about half of them.
+    struct Packed {
+        std::vector<Vertex> verts;
+        std::vector<u32> idx;
+        std::vector<std::array<u8, 4>> colors;
+        std::vector<u16> color_of;
+    };
+    static Packed pack(const Mesh& m);
     // Empty when the file is empty (missing), or with a warning when it is malformed.
     static std::vector<Mesh> parse(ByteSpan flare);
-    void load(ByteSpan flare) { meshes_ = parse(flare); }
+    void load(ByteSpan flare);
     bool empty() const { return meshes_.empty(); }
+    // The meshes' vertices, and how many of them add draws (Packed).
+    size_t vertices() const {
+        size_t n = 0;
+        for (const Mesh& m : meshes_) n += m.verts.size();
+        return n;
+    }
+    size_t distinct_vertices() const {
+        size_t n = 0;
+        for (const Packed& m : packed_) n += m.verts.size();
+        return n;
+    }
     // Adds the meshes centred at view-space (x, y) at depth `d` in front of the camera, scaled by
     // `s`, coloured `col` with visibility `vis` (0..1), to `b` (in `rect`'s units): Cs As / 128 +
     // Cd, i.e. two passes of the additive Cs As / 255 + Cd. Drawn into the view's picture (at the
@@ -63,10 +84,20 @@ public:
     // (ScreenBatch::Vertex::depth; 1: in front of everything, not depth-tested in effect).
     static void add_mesh(const Mesh& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
                          float x, float y, float d, float sx, float sy, const std::array<float, 3>& col, float vis,
+                         float depth = 1.0f) {
+        add_mesh(pack(m), b, fr, rect, x, y, d, sx, sy, col, vis, depth);
+    }
+    static void add_mesh(const Packed& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
+                         float x, float y, float d, float sx, float sy, const std::array<float, 3>& col, float vis,
                          float depth = 1.0f);
     // As above, the mesh's x and y taken through the 2 x 2 matrix with columns (m[0], m[1]) and
     // (m[2], m[3]) in view space (x across, y up); z unscaled.
     static void add_mesh(const Mesh& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
+                         float x, float y, float d, const std::array<float, 4>& mat, const std::array<float, 3>& col,
+                         float vis, float depth = 1.0f) {
+        add_mesh(pack(m), b, fr, rect, x, y, d, mat, col, vis, depth);
+    }
+    static void add_mesh(const Packed& m, render::ScreenBatch& b, const render::Frustum& fr, const SDL_FRect& rect,
                          float x, float y, float d, const std::array<float, 4>& mat, const std::array<float, 3>& col,
                          float vis, float depth = 1.0f);
     // The vertex program's colour of a vertex as the GS gets it (0..255 per channel; the
@@ -78,9 +109,16 @@ public:
     // rim 2k + 2; rim j at angle 2 pi j / 14, x = cos, y = sin), centre RGBA 0xFF, rim 0. The sun
     // disc and every lamp halo are drawn with it (presentation §I6, §J1).
     static const Mesh& disc_mesh();
+    static const Packed& disc_packed(); // (pack(disc_mesh()))
+    // add_mesh's screen positions by one division a depth and multiplications, not Frustum::screen_x's and screen_y's two
+    // divisions a coordinate: the same to within a few float steps (well under a thousandth of a pixel). On for the PS
+    // Vita, whose divisions are slow and many here (some 40 lamps of 100-odd vertices a frame).
+    static void set_reciprocal_projection(bool on);
+    static bool reciprocal_projection();
 
 private:
     std::vector<Mesh> meshes_;
+    std::vector<Packed> packed_; // (pack(meshes_[i]))
 };
 
 struct LampType {
