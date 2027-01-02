@@ -6,6 +6,7 @@
 #include "base/log.h"
 #include "render/gpu_context.h"
 #include "render/gxm/renderer2d.h"
+#include "render/view3d_internal.h"
 #include "render/gxm/texture_pack.h"
 #include "render/gxm/shaders/generated/alpha_fill_f_gxp.h"
 #include "render/gxm/shaders/generated/alpha_zero_f_gxp.h"
@@ -34,6 +35,7 @@
 #include "render/gxm/shaders/generated/model_frag_i_fade_uvr_keep_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_test_keep_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_i_test_uvr_keep_gxp.h"
+#include "render/gxm/shaders/generated/model_frag_i_wet_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_opaque_gxp.h"
 #include "render/gxm/shaders/generated/model_frag_plain_gxp.h"
 #include "render/gxm/shaders/generated/model_vert_clipped_gxp.h"
@@ -180,7 +182,7 @@ const char* const kFragmentNames[] = {
         "model", "plain", "opaque", "fast", "fast_opaque", "fast_uvr", "fast_uvr_opaque", "post", "env", "copy", "resample", "half", "fx",
         "filter", "no_color", "alpha_fill", "alpha_zero", "env_cube", "i_opaque", "i_opaque_uvr", "i_test", "i_test_uvr", "i_fade",
         "i_fade_uvr", "i_filter", "i_env_cube", "i_env_sphere", "i_mask", "i_mask_uvr", "i_wheel",
-        "i_test_keep", "i_test_uvr_keep", "i_fade_keep", "i_fade_uvr_keep"};
+        "i_test_keep", "i_test_uvr_keep", "i_fade_keep", "i_fade_uvr_keep", "i_wet"};
 } // namespace
 
 bool Gpu3D::create(Renderer2D* r2d) {
@@ -229,6 +231,10 @@ bool Gpu3D::create(Renderer2D* r2d) {
         }
     }
     trilinear_ = !env_is("GT3R_GXM_TRILINEAR", '0');
+    backdrop_last_ = !env_is("GT3R_BACKDROP_LAST", '0');
+    wet_one_pass_ = !env_is("GT3R_WET_ONE_PASS", '0');
+    if (!wet_one_pass_) LOG_INFO("gxm 3D: GT3R_WET_ONE_PASS=0: the wet road's reflection by a quad over the screen");
+    if (!backdrop_last_) LOG_INFO("gxm 3D: GT3R_BACKDROP_LAST=0: the sky and the backdrop before the scenery");
     if (intent_) {
         vertex_ids_[kIntentVertex] = d.register_program(shaders::model_vert_i_gxp);
         vertex_ids_[kIntentUnlit] = d.register_program(shaders::model_vert_i_unlit_gxp);
@@ -251,6 +257,7 @@ bool Gpu3D::create(Renderer2D* r2d) {
         intent_fragment_ids_[kIntentTestUvrKeep] = d.register_program(shaders::model_frag_i_test_uvr_keep_gxp);
         intent_fragment_ids_[kIntentFadeKeep] = d.register_program(shaders::model_frag_i_fade_keep_gxp);
         intent_fragment_ids_[kIntentFadeUvrKeep] = d.register_program(shaders::model_frag_i_fade_uvr_keep_gxp);
+        intent_fragment_ids_[kIntentWet] = d.register_program(shaders::model_frag_i_wet_gxp);
         for (int s = kIntentVertex; s < kVertexPrograms; ++s) intent_ = intent_ && vertex_ids_[s];
         for (int s = kIntentOpaque; s < kFragmentPrograms; ++s) intent_ = intent_ && intent_fragment_ids_[s];
         if (!intent_) LOG_WARN("gxm 3D: the intent shaders did not register: the exact ones draw");
@@ -466,6 +473,17 @@ SDL_GPUGraphicsPipeline* Gpu3D::make_pipeline(const PipelineKey& key) {
     auto* p = new SDL_GPUGraphicsPipeline;
     p->fragment = device().fragment_program(fid, vid, &blend);
     if (ifs_region >= 0) p->fragment_region = device().fragment_program(intent_fragment_ids_[ifs_region], vid, &blend);
+    // The wet road's composite over its mask's triangles (PassEncoder::set_wet) goes through a Fast stage's pipeline
+    // that blends by the frame alpha: the same blend of the colour, and the alpha left at nothing, so that a second
+    // triangle of the mask on a pixel adds nothing there.
+    if (wet_one_pass_ && ifs >= 0 && b.enable_blend && b.src_color_blendfactor == SDL_GPU_BLENDFACTOR_DST_ALPHA &&
+        (st.fragment == FragmentStage::FastPlain || st.fragment == FragmentStage::FastUvr || st.fragment == FragmentStage::FastOpaque ||
+         st.fragment == FragmentStage::FastUvrOpaque)) {
+        SceGxmBlendInfo wet = blend;
+        wet.colorMask = SCE_GXM_COLOR_MASK_ALL;
+        wet.alphaFunc = SCE_GXM_BLEND_FUNC_ADD, wet.alphaSrc = wet.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+        p->fragment_wet = device().fragment_program(intent_fragment_ids_[kIntentWet], vid, &wet), p->wet_slot = u8(kIntentWet);
+    }
     p->vertex16 = vertex_programs_[vslot][0];
     p->vertex32 = vertex_programs_[vslot][1];
     p->vertex_slot = u8(vslot);
@@ -803,14 +821,27 @@ SDL_GPUTexture* Gpu3D::create_cube_copy(const SDL_GPUTexture& cube) {
 
 void Gpu3D::begin_frame() { r2d_->begin_frame(); }
 
+namespace {
+thread_local int t_scene_w = 0, t_scene_h = 0; // (Gpu3D::set_scene_size)
+}
+void Gpu3D::set_scene_size(int w, int h) { t_scene_w = w, t_scene_h = h; }
+void Gpu3D::scene_size(int& w, int& h) { w = t_scene_w, h = t_scene_h; }
+
+void Gpu3D::set_viewport(SceGxmContext* ctx, int w, int h) const {
+    const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
+    float lo = 0.0f, hi = 1.0f; // (clip z in [0, 1], as SDL_GPU's)
+    if (backdrop_last_) view3d_internal::depth_slice_range(view3d_internal::kBackdropSlices, view3d_internal::kBackdropSlices, lo, hi);
+    sceGxmSetViewport(ctx, hw, hw, hh, -hh, lo, hi - lo);
+    set_scene_size(w, h);
+}
+
 void Gpu3D::begin_scene(SDL_GPUTexture* target, int w, int h, int face) {
     device().run_recorded(); // (the scenes recorded before this one first)
     r2d_->end_scene();
     Device& d = device();
     d.begin_scene(face >= 0 && target->faces ? &target->faces[face] : &target->surface);
     SceGxmContext* ctx = d.context();
-    const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
-    sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f); // (clip z in [0, 1], as SDL_GPU's)
+    set_viewport(ctx, w, h);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
     target->last_frame = d.frame();
     ++counts_[scene_kind_].scenes;
@@ -824,8 +855,7 @@ bool Gpu3D::begin_display_scene(int w, int h) {
     device().run_recorded();
     if (!r2d_->begin_3d()) return false;
     SceGxmContext* ctx = device().context();
-    const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
-    sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f);
+    set_viewport(ctx, w, h);
     sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, unsigned(w - 1), unsigned(h - 1));
     ++counts_[scene_kind_].scenes;
     return true;

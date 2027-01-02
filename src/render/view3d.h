@@ -446,6 +446,11 @@ struct DrawItem {
     // WetRoad stencil masking (when GpuContext::stencil() is on): 1 = alpha-zero clear + clear stencil bit 0,
     // 2 = mask mesh sets stencil bit 0, 3 = composite quad tests stencil bit 0 == 1 (skips non-road pixels).
     u8 wet_stencil = 0;
+    // With wet_stencil 3: what the composite quad's vertices hold, for the pass that draws the composite with the mask's
+    // own triangles (PassEncoder::wet_one_pass): its colour, and its texture coordinates over the view, (x, y) of the
+    // view's size from its top left at (x wet_uv[0] + wet_uv[2], y wet_uv[1] + wet_uv[3]).
+    float wet_color[3] = {1, 1, 1};
+    float wet_uv[4] = {1, 1, 0, 0};
     // Double-sided primitives culled like the rest (back faces): a car body seen from inside
     // (VR's in-car view) shows its bonnet, not the inside of its roof and windows.
     bool single_sided = false;

@@ -68,6 +68,10 @@ struct SDL_GPUGraphicsPipeline {
     // The intent Plain and Opaque stages' program for a draw with a texture region (FragmentUniforms::uv_region), which
     // the pass encoder picks by the draw's uniforms; null in the other pipelines.
     SceGxmFragmentProgram* fragment_region = nullptr;
+    // model_frag_i_wet (the wet road's composite over its mask: PassEncoder::set_wet), in the Fast stages' pipelines
+    // that blend by the frame alpha, with Gpu3D::wet_one_pass; null in the others.
+    SceGxmFragmentProgram* fragment_wet = nullptr;
+    gt3r::u8 wet_slot = 0;
     // The programs' numbers in Gpu3D's counts (Gpu3D::kVertexNames, kFragmentNames): the stage's vertex program and the
     // lean three, `fragment` and `fragment_region`.
     gt3r::u8 vertex_slot = 0, lean_slot[3] = {}, fragment_slot = 0, region_slot = 0;
@@ -166,6 +170,22 @@ public:
     bool guard_band_on_cpu() const;
     // Mip levels blended (trilinear) unless GT3R_GXM_TRILINEAR=0: the nearest level then, to measure what the blend costs.
     bool trilinear() const { return trilinear_; }
+    // View3D::encode draws the sky and the backdrop after the scenery's solid draws, in depth slices of their own
+    // (PassEncoder::depth_slices), so that the scenery hides them rather than covering them: on the device paris's view
+    // took about 3 ms less. GT3R_BACKDROP_LAST=0 (through args.txt's --env) draws them first, as the original.
+    // (Vita3K loses coplanar passes over the road with it, tsukuba's reflection layer and grandvalley's lines: the
+    // device draws them as before.)
+    bool backdrop_last() const { return backdrop_last_; }
+    // With the intent programs the wet road's reflection is blended with its mask's own triangles (model_frag_i_wet), not
+    // by a quad over the screen, and the frame alpha is not cleared over the screen before the mask (View3D::encode).
+    // GT3R_WET_ONE_PASS=0 (through args.txt's --env): the quads, as the original.
+    bool wet_one_pass() const { return wet_one_pass_ && intent_; }
+    // The size of the scene the calling thread draws into (begin_scene, begin_display_scene; a recording thread: its
+    // job's), for a viewport set again inside it.
+    static void set_scene_size(int w, int h);
+    // A 3D scene's viewport (z: the whole depth range, or with backdrop_last its upper part).
+    void set_viewport(SceGxmContext* ctx, int w, int h) const;
+    static void scene_size(int& w, int& h);
 
     // The draws and triangles of each program, by the kind of scene, summed over the period of the device's "GPU:" line
     // and logged after it ("GPU 3D:" lines, a frame's means). set_scene_kind: what the scenes begun from now on are.
@@ -228,9 +248,9 @@ private:
     // The fragment programs' numbers in the counts: FragmentStage's, then model_frag_env_cube and the intent ones.
     enum : int { kFragEnvCube = 17, kIntentOpaque, kIntentOpaqueUvr, kIntentTest, kIntentTestUvr, kIntentFade, kIntentFadeUvr,
                  kIntentFilter, kIntentEnvCube, kIntentEnvSphere, kIntentMask, kIntentMaskUvr, kIntentWheel,
-                 kIntentTestKeep, kIntentTestUvrKeep, kIntentFadeKeep, kIntentFadeUvrKeep, kFragmentPrograms };
+                 kIntentTestKeep, kIntentTestUvrKeep, kIntentFadeKeep, kIntentFadeUvrKeep, kIntentWet, kFragmentPrograms };
     SceGxmShaderPatcherId intent_fragment_ids_[kFragmentPrograms] = {}; // (kIntentOpaque and after)
-    bool intent_ = false, trilinear_ = true;
+    bool intent_ = false, trilinear_ = true, backdrop_last_ = false, wet_one_pass_ = false;
     static inline thread_local SceneKind scene_kind_ = kOtherTarget;
     struct Counts {
         u32 scenes = 0;

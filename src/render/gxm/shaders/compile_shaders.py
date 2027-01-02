@@ -49,7 +49,7 @@ MODELS = [("model_vert", "model_v.cg", []), ("model_vert_fast", "model_v.cg", ["
           ("model_frag_i_fade_keep", "model_intent_f.cg", ["FADE", "KEEP"]),
           ("model_frag_i_fade_uvr_keep", "model_intent_f.cg", ["FADE", "KEEP", "UVR"]),
           ("model_frag_i_filter", "model_intent_f.cg", ["FILTER", "NO_DISCARD"]), ("model_frag_i_env_cube", "model_intent_f.cg", ["ENV"]),
-          ("model_frag_i_env_sphere", "model_intent_f.cg", ["ENV", "SPHERE"])]
+          ("model_frag_i_env_sphere", "model_intent_f.cg", ["ENV", "SPHERE"]), ("model_frag_i_wet", "model_intent_f.cg", ["WET"])]
 # The model's sources that do not reproduce the GS's arithmetic: built with -fastprecision, as the small shaders.
 INTENT = {"model_intent_f.cg"}
 

@@ -3,6 +3,7 @@
 #if defined(__vita__)
 
 #include "base/log.h"
+#include "render/gxm/gpu3d.h"
 #include "render/gxm/gxm_device.h"
 
 #include <psp2/kernel/processmgr.h>
@@ -226,8 +227,7 @@ void Recorder::record(Worker& w, Job& job) {
              sceGxmSetDeferredContextVertexBuffer(ctx, vertex, vertex_size) >= 0 &&
              sceGxmSetDeferredContextFragmentBuffer(ctx, fragment, fragment_size) >= 0 && sceGxmBeginCommandList(ctx) >= 0;
     if (job.ok) {
-        const float hw = float(job.w) * 0.5f, hh = float(job.h) * 0.5f;
-        sceGxmSetViewport(ctx, hw, hw, hh, -hh, 0.0f, 1.0f);
+        gpu3d().set_viewport(ctx, int(job.w), int(job.h)); // (as Gpu3D::begin_scene's)
         sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, job.w - 1, job.h - 1);
         sceGxmSetFrontStencilRef(ctx, 1);
         job.fn(job.arg);

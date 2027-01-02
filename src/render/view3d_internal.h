@@ -33,6 +33,18 @@ inline uint32x4_t neon_gt(float32x4_t a, float32x4_t b) {
 // The depth targets' clear: the far plane (the depth is reversed, see render::perspective).
 inline constexpr float kFarDepth = 0.0f;
 
+// The depth range's slices (PassEncoder::set_depth_slice; View3D::encode's backdrop drawn last): `slices` of a sixteenth
+// of the range each from the far end, one for each run drawn behind everything else, and the rest of the range for what
+// is left (slice `slices`). -1: the whole range. A run in a lower slice lies behind every pixel of a higher one, as after
+// a depth reset; a sixteenth keeps 20 of a 24-bit depth's bits for the sky's and the backdrop's own order.
+inline constexpr int kBackdropSlices = 2; // (the sky's run and the backdrop's)
+inline void depth_slice_range(int slice, int slices, float& lo, float& hi) {
+    constexpr float kSlice = 1.0f / 16.0f;
+    if (slice < 0) lo = 0.0f, hi = 1.0f;
+    else if (slice < slices) lo = kSlice * float(slice), hi = kSlice * float(slice + 1);
+    else lo = kSlice * float(slices), hi = 1.0f;
+}
+
 // Uniform blocks; layouts match model.vert / model.frag (std140).
 struct VertexUniforms {
     float mvp[16];

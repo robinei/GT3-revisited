@@ -16,6 +16,9 @@
 //   alone;
 //   model_frag_i_wheel (FADE WHEEL): model_frag_fx's spin blur of a wheel's face (DrawItem::wheel_blur 2), the mean of
 //   the picture's sixteen turned copies, then as model_frag_i_fade;
+//   model_frag_i_wet (WET): the wet road's composite (race/wet_road.cpp: the reflection's picture blended over the
+//   screen by the frame alpha its mask wrote) drawn with the mask's own triangles a second time: the picture read at
+//   the pixel, where the mask drew (View3D::encode; unless GT3R_WET_ONE_PASS=0);
 //   model_frag_i_env_cube (ENV): model_frag_env_cube, the car reflection read from the cube;
 //   model_frag_i_env_sphere (ENV SPHERE): the car reflection read from a sphere map (env_ground.w 3).
 //
@@ -75,7 +78,20 @@ struct IntentFragment {
 };
 uniform IntentFragment u : BUFFER[1];
 
-#ifndef ENV
+#ifdef WET
+// u.fog.rgb: the composite quad's colour; the pixel to the picture's coordinates, as the quad's vertices had them: times
+// (u.fog.w, u.offs.z), plus u.test.zw (DrawItem::wet_uv over the view's size); u.test.xy, u.scale.rgb and u.offs.x: the alpha test and the picture's
+// scale, as the other programs'. The pixels the mask dropped (its alpha test, GT3's far plane) are dropped here: the
+// frame alpha there is not the mask's. The pipeline blends by the frame alpha and leaves it at nothing
+// (Gpu3D::make_pipeline), so the mask's next triangle on the pixel changes nothing.
+uniform sampler2D u_picture : TEXUNIT2;
+half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEXCOORD2, float4 frag_coord : WPOS) : COLOR {
+    half a = tex2D<half4>(u_tex, v_uv).a * v_color.a;
+    clip(min(v_fog.y, a * (half)u.test.x + (half)u.test.y));
+    half3 c = saturate(tex2D<half4>(u_picture, frag_coord.xy * float2(u.fog.w, u.offs.z) + u.test.zw).rgb * (half3)u.fog.rgb);
+    return half4(c * (half3)u.scale.rgb - (half)u.offs.x, 0.0);
+}
+#elif !defined(ENV)
 half4 main(float2 v_uv : TEXCOORD0, half4 v_color : TEXCOORD1, half2 v_fog : TEXCOORD2
 #ifdef FADE
            , float4 frag_coord : WPOS

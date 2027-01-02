@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 // View3D::encode: the draws of a pass, the state each needs set only where it changes. (view3d.cpp: the passes.)
 
@@ -301,6 +302,40 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         fu_kind = kind;
     };
     const GpuModel* bound_model = nullptr;
+    // The wet road over its mask alone (PassEncoder::wet_one_pass: the PS Vita unless GT3R_WET_ONE_PASS=0): with the
+    // frame alpha's clear, the mask and the composite all there (race/wet_road.cpp's three items), neither quad over the
+    // screen is drawn. The mask writes its weights into the frame alpha as it does, and in the composite's place its
+    // triangles are drawn again (wet_prims), blending the composite's picture, read at the pixel, by the frame alpha
+    // (set_wet around them: the encoder's program, its fragment block and samplers set anew on either side). Where the
+    // mask did not draw, the frame alpha is then what the scenery left, not nothing, and on the mask nothing, not its
+    // weight: no pass after the composite reads it before writing it.
+    const DrawItem* wet_comp = nullptr;
+    struct WetPrim {
+        const Visible* v;
+        const scene::Primitive* p;
+        int half;
+        u8 pre_flags;
+    };
+    std::vector<WetPrim> wet_prims;
+    bool wet_done = false;
+    std::function<void(const WetPrim&)> wet_again;
+    if (enc.wet_one_pass() && !osp_pass_ && which != Items::SpinMask && !opt.transmission && opt.clear[3] >= 1.0f) {
+        bool clear = false, mask = false;
+        for (const DrawItem& it : items) {
+            clear = clear || it.wet_stencil == 1, mask = mask || it.wet_stencil == 2;
+            if (it.wet_stencil == 3 && it.texture && it.dest_alpha_blend) wet_comp = &it;
+        }
+        if (!clear || !mask) wet_comp = nullptr;
+    }
+    bool wet_on = false;
+    auto set_wet = [&](bool on) {
+        if (on == wet_on) return;
+        ++state_serial;
+        flush();
+        wet_on = on;
+        enc.set_wet(on ? wet_comp->texture : nullptr, ctx_.sampler(true, true, true), wet_comp->wet_color, wet_comp->wet_uv);
+        fu_kind = 0, sbs_bound_count = 0;
+    };
     const Visible* pushed = nullptr;
     bool pushed_lines = false;
     VertexUniforms pushed_vu{};
@@ -446,6 +481,18 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     bool prim_queued = false; // draw_prim_one drew its primitive (set there; the buckets ask)
     auto draw_prim_one = [&](const Visible& v, const scene::Primitive& p, int half, u8 pre_flags = 0) {
         if (p.index_count == 0) return;
+        if (wet_comp && v.item->wet_stencil) { // (the wet road over its mask alone: above)
+            if (v.item->wet_stencil == 1) return;
+            if (v.item->wet_stencil == 3) {
+                if (wet_done) return;
+                wet_done = true;
+                set_wet(true);
+                for (size_t k = 0; k < wet_prims.size(); ++k) wet_again(wet_prims[k]);
+                set_wet(false);
+                return;
+            }
+            if (!wet_on) wet_prims.push_back({&v, &p, half, pre_flags});
+        }
         const size_t pi = size_t(&p - v.mesh->primitives.data());
         const GpuModel* model = v.item->model;
         PipelineKey key;
@@ -639,6 +686,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             if (ctx_.stencil())
                 key.stencil = v.item->wet_stencil == 1 ? 1 : v.item->wet_stencil == 2 ? 2 : 6;
         }
+        // (The wet road's composite over its mask: the mask's triangles blend by the frame alpha they wrote.)
+        if (wet_on && key.alpha == AlphaWrite::Only)
+            key.blend = wet_comp->dest_alpha_blend == 1 ? BlendMode::DestAlphaLerp : BlendMode::DestAlphaAdd, key.alpha = AlphaWrite::Keep;
         // HDR draws use the full model.frag so PLAIN stays free of the HDR lamp-glow path (and dead varyings).
         if (hdr_active_ && !key.gs_filter) key.plain = false;
         guard = guard_on_ && v.item->guard_band;
@@ -1045,6 +1095,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         queue();
         draw_clipped();
     };
+    wet_again = [&](const WetPrim& w) { draw_prim_one(*w.v, *w.p, w.half, w.pre_flags); };
     // GT4 sets the frame alpha to 0x80 over the whole picture before its cars (the course's last full-screen
     // blend writes its source alpha 0x80): a car's reflection adds in full over what its windows show of
     // the course. Here: before the first scene::kFrameAlpha pass, the alpha 1 and the stencil's full bit set.
@@ -1160,8 +1211,9 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
     // items count as part of the in-order item before them).
     // DrawItem::depth_reset: the far plane's depth over the viewport (GT3's Z-only sprite after
     // its backdrop), the colour and alpha untouched.
+    bool in_slice = false; // drawing the backdrop's runs in their own depth slices (below): no depth reset after them
     auto reset_depth = [&] {
-        if (!quad_vb_ || !quad_ib_) return;
+        if (in_slice || !quad_vb_ || !quad_ib_) return;
         PipelineKey key;
         key.cull = CullMode::None;
         key.depth_write = false;
@@ -1203,11 +1255,54 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             if (vis[i].item->depth_reset && vis[i].item->in_order && !vis[i].item->background) prepass_at = i + 1;
     }
     size_t run = 0; // first entry of the current item (or joined items)
-    for (size_t i = 0; i < vis.size(); ++i) {
+    // The backdrop last (PassEncoder::depth_slices: the PS Vita unless GT3R_BACKDROP_LAST=0; elsewhere a trial with =1): the runs before the scenery that
+    // end in a depth reset (the sky and its moving planes, the backdrop) are drawn after the scenery's solid draws, each
+    // in a slice of the depth range of its own below everything else's, in place of the resets. The picture is the same:
+    // a solid draw of the scenery covers what is behind it whichever of the two is drawn first, and each run still lies
+    // behind whatever follows it. Where the scenery covers the sky, a tiler then shades neither the sky's pixels (which
+    // a blended layer over them or the reset otherwise forces it to) nor its blended layers'.
+    // [slice_begin, slice_end): those runs' entries (none: as the list has them).
+    size_t slice_begin = 0, slice_end = 0;
+    bool slices_drawn = true;
+    if (enc.depth_slices() && solid && opt.wire == WireMode::Off && !spin_mask && !osp_pass_ && which != Items::ModDepth) {
+        auto plain_entry = [&](const Visible& e) {
+            return e.item->in_order && !e.item->background && !e.item->helper && !model_order(e) && e.item->alpha >= 1.0f;
+        };
+        size_t i = 0;
+        while (i < vis.size() && vis[i].item->background) ++i;
+        slice_begin = i;
+        for (int runs = 0; runs < PassEncoder::kBackdropSlices && i < vis.size(); ++runs) {
+            size_t e = i;
+            while (e + 1 < vis.size() && same_run(e + 1)) ++e;
+            bool ok = vis[e].item->depth_reset;
+            for (size_t k = i; k <= e && ok; ++k) ok = plain_entry(vis[k]);
+            if (!ok) break;
+            i = e + 1;
+        }
+        slice_end = i;
+        // (What follows them: a run of scenery that sorts its solid draws, below.)
+        if (slice_end > slice_begin && i + 1 < vis.size() && plain_entry(vis[i]) && same_run(i + 1)) slices_drawn = false;
+        else slice_end = slice_begin;
+    }
+    std::function<size_t(size_t)> run_step;
+    auto draw_slices = [&] {
+        slices_drawn = true, in_slice = true;
+        const size_t saved_run = run;
+        int slice = 0;
+        for (size_t k = slice_begin; k < slice_end; ++k) {
+            if (k == slice_begin || !same_run(k)) run = k, flush(), enc.set_depth_slice(slice++);
+            k = run_step(k);
+        }
+        flush();
+        enc.set_depth_slice(PassEncoder::kBackdropSlices);
+        run = saved_run, in_slice = false;
+    };
+    // Entry i of the list and what is drawn with it (the rest of its run, for a sorted run). Returns the last entry drawn.
+    run_step = [&](size_t i) -> size_t {
         const Visible& v = vis[i];
         if (i > 0 && !same_run(i)) run = i;
         if (!prepassed && i >= prepass_at) prepassed = true, depth_prepass();
-        if (v.item->background || !(solid || v.item->helper)) continue;
+        if (v.item->background || !(solid || v.item->helper)) return i;
         if (model_order(v)) {
             if (!prepassed) prepassed = true, depth_prepass();
             for (const scene::Primitive& p : v.mesh->primitives) {
@@ -1216,7 +1311,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                 else if (hole_split(p)) draw_prim(v, p, 3), draw_prim(v, p, 4);
                 else draw_prim(v, p);
             }
-            continue;
+            return i;
         }
         // State-sort depth-writing opaque primitives across multi-mesh in_order scenery runs:
         // draws all no_discard opaque solids first (maximizing Early-Z/LRZ), grouped by
@@ -1479,11 +1574,17 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
                     }
                 }
                 for (const SortPrim& s : sorted) draw_prim_one(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], 0, s.flags);
+                if (!slices_drawn && run == slice_end) {
+                    // (The lists are the run's own: the backdrop's runs use them too.)
+                    std::vector<SortPrim> kept_sorted, kept_ordered;
+                    kept_sorted.swap(sorted), kept_ordered.swap(ordered);
+                    draw_slices();
+                    kept_sorted.swap(sorted), kept_ordered.swap(ordered);
+                }
                 for (const SortPrim& s : ordered) draw_prim(vis[s.vis_i], vis[s.vis_i].mesh->primitives[s.prim_i], s.half);
                 for (size_t k = run; k <= run_end; ++k) draw_blended(vis[k]);
                 if (vis[run_end].item->depth_reset) reset_depth();
-                i = run_end;
-                continue;
+                return run_end;
             }
         }
         for (const scene::Primitive& p : v.mesh->primitives) {
@@ -1496,7 +1597,16 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
             for (size_t k = run; k <= i; ++k) draw_blended(vis[k]);
             if (v.item->depth_reset) reset_depth();
         }
+        return i;
+    };
+    for (size_t i = 0; i < vis.size(); ++i) {
+        if (i >= slice_begin && i < slice_end) { // (drawn after the scenery's solid draws: draw_slices)
+            if (!prepassed && i >= prepass_at) prepassed = true, depth_prepass();
+            continue;
+        }
+        i = run_step(i);
     }
+    if (!slices_drawn) draw_slices(); // (never: the run after them sorts)
     // The other blended primitives: model order, or back to front by mesh distance.
     std::vector<const Visible*> blended;
     for (const Visible& v : vis)
@@ -1517,6 +1627,7 @@ void View3D::encode(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Ma
         for (const auto& [v, p] : glass_drawn) draw_prim_one(*v, *p, half);
     if (covered) alpha_quad(4, opt.transmission);
     flush();
+    if (wet_comp) set_wet(false);
     // Wireframe.
     if (opt.wire != WireMode::Off)
         for (const Visible& v : vis) {

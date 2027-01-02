@@ -192,7 +192,22 @@ public:
     PassEncoder(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)
         : gpu_(gxm::gpu3d()), device_(gpu_.device()),
           ctx_(gxm::Recorder::current_context() ? gxm::Recorder::current_context() : device_.context()), frame_(device_.frame()),
-          shared_(gxm::recorder().threads() > 0) {}
+          shared_(gxm::recorder().threads() > 0), sliced_(gpu_.backdrop_last() && !null_encoder()) {}
+
+    // The backdrop drawn last (View3D::encode), on the PS Vita unless GT3R_BACKDROP_LAST=0 (Gpu3D::backdrop_last): every 3D scene
+    // is drawn into the depth range's upper part (Gpu3D::begin_scene's viewport), and the runs before the scenery (the
+    // sky, the backdrop) each into a slice below it (view3d_internal.h's depth_slice_range): the viewport's depth
+    // offset and scale, with the size the scene was begun with.
+    static constexpr int kBackdropSlices = view3d_internal::kBackdropSlices;
+    bool depth_slices() const { return sliced_; }
+    void set_depth_slice(int slice) {
+        float lo, hi;
+        view3d_internal::depth_slice_range(slice, kBackdropSlices, lo, hi);
+        int w = 0, h = 0;
+        gxm::Gpu3D::scene_size(w, h);
+        const float hw = float(w) * 0.5f, hh = float(h) * 0.5f;
+        sceGxmSetViewport(ctx_, hw, hw, hh, -hh, lo, hi - lo);
+    }
 
     // The pipeline's state, each part set only where it differs from what this encoder last set: most of a scene's
     // pipelines differ in their programs alone, which the draw sets (its own choice of them, and only when they change).
@@ -260,6 +275,19 @@ public:
             sceGxmSetFragmentTexture(ctx_, i, &t->bound);
         }
     }
+    // The wet road's composite over its mask (View3D::encode; Gpu3D::wet_one_pass): while set, the draws of the Fast
+    // stages' pipelines that blend by the frame alpha take model_frag_i_wet, its block theirs with the composite's
+    // colour `color` and the pixel's way to the picture's coordinates (`uv`, DrawItem::wet_uv, over the scene's size),
+    // its picture `picture` on unit 2. The fragment block is pushed anew after every change of it (View3D::encode does).
+    bool wet_one_pass() const { return gpu_.wet_one_pass() && !null_; }
+    void set_wet(SDL_GPUTexture* picture, const SDL_GPUSampler* sampler, const float* color, const float* uv) {
+        wet_ = picture != nullptr;
+        if (!wet_) return;
+        for (int i = 0; i < 3; ++i) wet_color_[i] = color[i];
+        for (int i = 0; i < 4; ++i) wet_uv_[i] = uv[i];
+        const SDL_GPUTextureSamplerBinding b[3] = {{nullptr, nullptr}, {nullptr, nullptr}, {picture, const_cast<SDL_GPUSampler*>(sampler)}};
+        bind_samplers(b, 3);
+    }
     void push_vertex_uniforms(u32 slot, const void* data, u32 size) {
         if (null_) return;
         const void* m = uniforms(data, size);
@@ -286,6 +314,13 @@ public:
                 std::memcpy(&u, data, size);
                 gxm_intent::Fragment f;
                 const u32 bytes = gxm_intent::fragment(u, size, f);
+                if (wet_) { // (model_frag_i_wet's rows: model_intent_f.cg)
+                    int w = 0, h = 0;
+                    gxm::Gpu3D::scene_size(w, h);
+                    for (int i = 0; i < 3; ++i) f.fog[i] = wet_color_[i];
+                    f.fog[3] = wet_uv_[0] / float(std::max(w, 1)), f.offs[2] = wet_uv_[1] / float(std::max(h, 1));
+                    f.test[2] = wet_uv_[2], f.test[3] = wet_uv_[3];
+                }
                 if (const void* m = uniforms(&f, bytes)) sceGxmSetFragmentUniformBuffer(ctx_, 1, m);
                 full_ = false;
                 return;
@@ -352,6 +387,7 @@ public:
                 if (tex_w_ != intent_w_ || tex_h_ != intent_h_) push_intent();
             }
         }
+        if (wet_ && pipe_->fragment_wet) fp = pipe_->fragment_wet, fragment_slot = pipe_->wet_slot;
         // (The stream again with another program: its streams are the program's.)
         if (vp != vertex_) sceGxmSetVertexProgram(ctx_, vp), vertex_ = vp, stream_ = nullptr;
         if (fp != fragment_) sceGxmSetFragmentProgram(ctx_, fp), fragment_ = fp;
@@ -395,6 +431,7 @@ private:
     SceGxmContext* ctx_;
     uint64_t frame_;
     const bool shared_; // recording threads run: textures' kept descriptors are left alone (bind_samplers)
+    const bool sliced_; // the depth range in slices (depth_slices)
     // GT3R_GXM_NULL=1 (through args.txt's --env): no GXM call is made and no block built or copied, so the `Frames:`
     // line's draw time is View3D::encode's own work; the difference from a run without it is this encoder's and GXM's.
     const bool null_ = null_encoder();
@@ -428,6 +465,8 @@ private:
     gxm_intent::FragmentUniforms fu_{};
     bool full_ = false, region_ = false, flat_ = false;
     bool wheel_pushed_ = false; // the intent block is model_frag_i_wheel's (draw), not push_intent's
+    bool wet_ = false;          // set_wet
+    float wet_color_[3] = {1, 1, 1}, wet_uv_[4] = {1, 1, 0, 0};
     float tex_w_ = 1, tex_h_ = 1, intent_w_ = 0, intent_h_ = 0;
     float lit_mode_ = -1.0f; // VertexLighting::eye_dir.w as last pushed (none yet: the stage's whole program)
     SDL_GPUBuffer* vertices_ = nullptr;

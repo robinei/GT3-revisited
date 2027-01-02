@@ -7,6 +7,7 @@
 #include "render/guard_band.h"
 #include "render/mod_shaders.h"
 #include "render/view3d_internal.h"
+#include "render/pass_encoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,16 @@
 #include <cstring>
 
 namespace gt3r::render {
+
+namespace {
+// Where the depth range of the view's own picture starts: 0, or with GT3R_BACKDROP_LAST=1 (a trial: View3D::encode
+// draws the sky and the backdrop last) above the slices that hold those (view3d_internal.h's depth_slice_range).
+float scene_depth_lo() {
+    float lo = 0.0f, hi = 1.0f;
+    if (PassEncoder::backdrop_last()) view3d_internal::depth_slice_range(view3d_internal::kBackdropSlices, view3d_internal::kBackdropSlices, lo, hi);
+    return lo;
+}
+} // namespace
 
 using namespace view3d_internal;
 
@@ -343,7 +354,7 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     // orders the frames' uses of each target with barriers (the GPU is the limit at that size).
     const bool cycle = !(alloc > 1.0f && opt.fixed_width <= 0);
     SDL_SetTextureScaleMode(wrapper_, opt.nearest ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
-    const SDL_GPUViewport used_viewport{0, 0, float(pw), float(ph), 0, 1};
+    const SDL_GPUViewport used_viewport{0, 0, float(pw), float(ph), scene_depth_lo(), 1};
     const SDL_Rect used_rect{0, 0, pw, ph};
 
     batch_ = false;
@@ -491,7 +502,9 @@ void View3D::draw(SDL_Renderer* renderer, const SDL_FRect& rect, const Mat4& vie
     frame_alpha_written_ = false;
     spin_rects_.clear();
     spin_px_ = 0.5f * float(pw);
+    PassEncoder::slice_viewport() = &used_viewport; // (GT3R_BACKDROP_LAST: the depth slices of the view's own picture)
     encode(cmd, pass, view, proj, eye, items, opt, Items::Early);
+    PassEncoder::slice_viewport() = nullptr;
     spin_px_ = 0;
     if (!after_pass) encode_after_scene(cmd, pass, view, proj, eye, items, opt, screen);
     SDL_EndGPURenderPass(pass);
@@ -801,7 +814,7 @@ bool View3D::encode_mod_depth(SDL_GPUCommandBuffer* cmd, const Mat4& view, const
     dt.cycle = cycle;
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
     if (!pass) return false;
-    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), 0, 1};
+    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), scene_depth_lo(), 1};
     const SDL_Rect sc{0, 0, used_w_, used_h_};
     SDL_SetGPUViewport(pass, &vp);
     SDL_SetGPUScissor(pass, &sc);
@@ -1019,7 +1032,7 @@ bool View3D::upload_clipped(SDL_GPUCommandBuffer* cmd, const Mat4& view, const M
 
 void View3D::encode_screen(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const ScreenBatch& b, u32 first_index,
                            bool frame, bool single) {
-    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), 0, 1};
+    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), scene_depth_lo(), 1};
     const SDL_Rect sc{0, 0, used_w_, used_h_};
     SDL_SetGPUViewport(pass, &vp);
     SDL_SetGPUScissor(pass, &sc);
@@ -1244,7 +1257,7 @@ void View3D::encode_osp_composite(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* 
 void View3D::encode_after_scene(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const Mat4& view, const Mat4& proj,
                                 const Vec3& eye, const std::vector<DrawItem>& items, const DrawOptions& o,
                                 const ScreenUpload& up) {
-    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), 0, 1};
+    const SDL_GPUViewport vp{0, 0, float(used_w_), float(used_h_), scene_depth_lo(), 1};
     const SDL_Rect sc{0, 0, used_w_, used_h_};
     SDL_SetGPUViewport(pass, &vp);
     SDL_SetGPUScissor(pass, &sc);
@@ -1253,7 +1266,9 @@ void View3D::encode_after_scene(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pa
     // Drawn off screen before the scene (encode_offscreen_particles), then the passes the off-screen ones leave out,
     // straight into the view (osp_rest_).
     if (osp_ready_) encode_osp_composite(cmd, pass), osp_rest_ = true;
+    PassEncoder::slice_viewport() = &vp; // (as the scene's)
     encode(cmd, pass, view, proj, eye, items, o, Items::Late);
+    PassEncoder::slice_viewport() = nullptr;
     osp_rest_ = false;
     stats_.meshes_drawn += early.meshes_drawn, stats_.meshes_culled += early.meshes_culled;
     stats_.draw_calls += early.draw_calls, stats_.triangles += early.triangles;

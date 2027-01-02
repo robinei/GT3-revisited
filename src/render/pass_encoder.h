@@ -5,14 +5,45 @@
 #include "render/gxm/pass_encoder_gxm.h" // (the Vita's, on GXM)
 #else
 #include "base/bytes.h"
+#include "render/view3d_internal.h"
 
 #include <SDL3/SDL_gpu.h>
+
+#include <cstdlib>
 
 namespace gt3r::render {
 
 class PassEncoder {
 public:
-    PassEncoder(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) : cmd_(cmd), pass_(pass) {}
+    PassEncoder(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) : cmd_(cmd), pass_(pass) {
+        if (const SDL_GPUViewport* v = slice_viewport(); v && backdrop_last()) sliced_ = true, viewport_ = *v;
+    }
+
+    // The backdrop drawn last (View3D::encode), a trial with GT3R_BACKDROP_LAST=1: the pass whose viewport View3D named
+    // (slice_viewport: the view's own picture, its depth range the upper part: View3D::draw) takes the runs before the
+    // scenery each in a slice below that part (view3d_internal.h's depth_slice_range).
+    static constexpr int kBackdropSlices = view3d_internal::kBackdropSlices;
+    static bool backdrop_last() {
+        static const bool on = [] {
+            const char* e = std::getenv("GT3R_BACKDROP_LAST");
+            return e && *e == '1';
+        }();
+        return on;
+    }
+    // The viewport of the pass the next encoders draw into (null: not known, no slices).
+    static const SDL_GPUViewport*& slice_viewport() {
+        static const SDL_GPUViewport* v = nullptr;
+        return v;
+    }
+    // The wet road's composite drawn with its mask's triangles: the PS Vita's alone (render/gxm/pass_encoder_gxm.h).
+    static constexpr bool wet_one_pass() { return false; }
+    void set_wet(SDL_GPUTexture*, const SDL_GPUSampler*, const float*, const float*) {}
+    bool depth_slices() const { return sliced_; }
+    void set_depth_slice(int slice) {
+        SDL_GPUViewport v = viewport_;
+        view3d_internal::depth_slice_range(slice, kBackdropSlices, v.min_depth, v.max_depth);
+        SDL_SetGPUViewport(pass_, &v);
+    }
 
     void bind_pipeline(SDL_GPUGraphicsPipeline* p) { SDL_BindGPUGraphicsPipeline(pass_, p); }
     void set_stencil_reference(u8 ref) { SDL_SetGPUStencilReference(pass_, ref); }
@@ -31,6 +62,8 @@ public:
 private:
     SDL_GPUCommandBuffer* cmd_;
     SDL_GPURenderPass* pass_;
+    bool sliced_ = false;
+    SDL_GPUViewport viewport_{};
 };
 
 } // namespace gt3r::render
